@@ -27,6 +27,15 @@ class DashboardSettings:
         "active_tab": "Market chart",
         "highlight_trade_id": None,
         "trade_side": "long",
+        "order_type": "market",
+        "execution_mode": "paper",
+        "account_history_from": None,
+        "portfolio_chart_mode": "portfolio_size",
+        "margin_mode": "cross",
+        "position_mode": "net_mode",
+        "reduce_only": False,
+        "tp_trigger_price_type": "last",
+        "sl_trigger_price_type": "last",
         "entry_price": 60000.0,
         "stop_loss": 59000.0,
         "take_profit": 62000.0,
@@ -51,6 +60,12 @@ class DashboardSettings:
     LIQUIDITY_WIDTHS = {22, 26, 30, 34, 38}
     TABS = {"Market chart", "New trade", "Trade ledger", "Account"}
     SIDES = {"long", "short"}
+    ORDER_TYPES = {"market", "limit", "post_only", "ioc", "fok"}
+    EXECUTION_MODES = {"paper", "blofin_live"}
+    PORTFOLIO_CHART_MODES = {"portfolio_size", "gain_pct"}
+    MARGIN_MODES = {"cross", "isolated"}
+    POSITION_MODES = {"net_mode", "long_short_mode"}
+    TRIGGER_PRICE_TYPES = {"last", "mark", "index"}
     MAX_WATCHLIST_SIZE = 20
 
     def __init__(self, path: str | Path = "ui_settings.json") -> None:
@@ -185,6 +200,56 @@ class DashboardSettings:
         if trade_side not in cls.SIDES:
             trade_side = defaults["trade_side"]
 
+        order_type = source.get("order_type")
+        if order_type not in cls.ORDER_TYPES:
+            order_type = defaults["order_type"]
+
+        execution_mode = source.get("execution_mode")
+        if execution_mode not in cls.EXECUTION_MODES:
+            execution_mode = defaults["execution_mode"]
+
+        account_history_from_raw = source.get(
+            "account_history_from",
+            defaults["account_history_from"],
+        )
+        if account_history_from_raw in (None, ""):
+            account_history_from = None
+        else:
+            try:
+                account_history_from = datetime.strptime(
+                    str(account_history_from_raw),
+                    "%Y-%m-%d",
+                ).date().isoformat()
+            except (TypeError, ValueError):
+                account_history_from = None
+
+        portfolio_chart_mode = source.get(
+            "portfolio_chart_mode",
+            defaults["portfolio_chart_mode"],
+        )
+        if portfolio_chart_mode not in cls.PORTFOLIO_CHART_MODES:
+            portfolio_chart_mode = defaults["portfolio_chart_mode"]
+
+        margin_mode = source.get("margin_mode")
+        if margin_mode not in cls.MARGIN_MODES:
+            margin_mode = defaults["margin_mode"]
+
+        position_mode = source.get("position_mode")
+        if position_mode not in cls.POSITION_MODES:
+            position_mode = defaults["position_mode"]
+
+        reduce_only = source.get("reduce_only", defaults["reduce_only"])
+        if not isinstance(reduce_only, bool):
+            reduce_only = defaults["reduce_only"]
+
+        tp_trigger_price_type = source.get("tp_trigger_price_type")
+        if tp_trigger_price_type not in cls.TRIGGER_PRICE_TYPES:
+            tp_trigger_price_type = defaults["tp_trigger_price_type"]
+
+        sl_trigger_price_type = source.get("sl_trigger_price_type")
+        if sl_trigger_price_type not in cls.TRIGGER_PRICE_TYPES:
+            sl_trigger_price_type = defaults["sl_trigger_price_type"]
+
         quantity_step = str(
             source.get("quantity_step", defaults["quantity_step"])
         ).strip()
@@ -206,6 +271,15 @@ class DashboardSettings:
             "active_tab": active_tab,
             "highlight_trade_id": highlight_trade_id,
             "trade_side": trade_side,
+            "order_type": order_type,
+            "execution_mode": execution_mode,
+            "account_history_from": account_history_from,
+            "portfolio_chart_mode": portfolio_chart_mode,
+            "margin_mode": margin_mode,
+            "position_mode": position_mode,
+            "reduce_only": reduce_only,
+            "tp_trigger_price_type": tp_trigger_price_type,
+            "sl_trigger_price_type": sl_trigger_price_type,
             "entry_price": cls._positive_float(
                 source.get("entry_price"),
                 defaults["entry_price"],

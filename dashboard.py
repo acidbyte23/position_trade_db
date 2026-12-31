@@ -6,11 +6,13 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import Awaitable, Callable
 from urllib.parse import quote
 
 import plotly.graph_objects as go
 from fastapi import Request
-from nicegui import app, ui
+from fastapi.responses import FileResponse
+from nicegui import Client, app, ui
 
 from market_data import BinanceSpotMarketData
 from shared_market_data import SharedMarketData
@@ -38,11 +40,18 @@ from user_workspace import (
 )
 from env_loader import load_env_file
 from database import AppDatabase
+from price_alerts import PriceAlertStore
+from price_alerts import normalize_symbol as normalize_alert_symbol
+
 from telegram_bot import (
     TelegramBotService,
     TelegramConfig,
     TelegramStore,
 )
+from exchange_credentials import ExchangeCredentialStore
+from blofin_private import BloFinAccountSnapshot, BloFinPrivateClient
+from market_data_blofin import BloFinFuturesMarketData
+from exchange_execution import BloFinExecutionService, ExchangeExecutionError
 from trade_timeline import (
     add_trade_window_shape,
     clipped_trade_window,
@@ -66,10 +75,22 @@ ACIDBYTE_FAVICON_URL = "/assets/acid-byte-icon.png?v=3"
 ACIDBYTE_APPLE_ICON_URL = "/assets/apple-touch-icon.png?v=3"
 
 DONATION_ADDRESS = "0x2dda5d9966dca1fb1cbf087296d3921626e553a6"
+BLOFIN_PRIVATE_EXECUTION_IMPLEMENTED = True
+BLOFIN_PRIVATE_ACCOUNT_READ_IMPLEMENTED = True
+BLOFIN_LIVE_TRADING_SERVER_ENABLED = (
+    os.getenv("BLOFIN_LIVE_TRADING_SERVER_ENABLED", "0").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
 
-LOGIN_DISCLAIMER = 'This platform does not provide financial advice. Trades recorded on the platform are virtual records only and are not real market trades or exchange orders. Position Control is solely a personal-use tool for position planning, risk calculations, trade journaling, and keeping a personal trade order book. Use of the platform is entirely at your own responsibility and risk. By logging in, you confirm that you understand and accept full responsibility for your use of the platform. AcidByte is not liable for your decisions, actions, real trades, losses, damages, or any other consequences arising from your use of the platform. You remain solely responsible for your own financial decisions and any real trades you place.'
+LOGIN_DISCLAIMER = 'This platform does not provide financial, investment, tax, or legal advice. In Paper Mode, every order, position, deposit, withdrawal, profit, and loss is a virtual record only and no exchange order is submitted. BloFin Real API Mode is a separate, explicitly enabled mode which may submit, cancel, or close real exchange orders and can cause real financial gains or losses. Saving API credentials alone does not enable real trading. Exchange execution may be affected by volatility, slippage, fees, funding, liquidation, insufficient liquidity, delayed or missing data, network outages, exchange downtime, API errors, software defects, and reconciliation failures. You are solely responsible for securing and permissioning your exchange API keys, reviewing every order, monitoring your BloFin account directly, and maintaining the ability to intervene on the exchange. By logging in or enabling an API connection, you accept full responsibility for all use, trading decisions, orders, losses, damages, tax obligations, and other consequences. AcidByte does not guarantee availability, execution, profitability, data accuracy, or loss prevention and is not liable for your decisions, actions, exchange activity, or resulting losses.'
 
 app.add_static_files("/assets", str(ASSETS_DIR))
+
+
+@app.get("/apple-touch-icon.png", include_in_schema=False)
+def apple_touch_icon() -> FileResponse:
+    """Serve the conventional URL requested automatically by mobile browsers."""
+    return FileResponse(ACIDBYTE_APPLE_ICON_FILE, media_type="image/png")
 
 DATA_DIR = Path(os.getenv("POSITION_CONTROL_DATA_DIR", "data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -93,10 +114,18 @@ def storage_secret() -> str:
 
     secret_path = DATA_DIR / "app_storage_secret.key"
     if secret_path.exists():
+        try:
+            os.chmod(secret_path, 0o600)
+        except OSError:
+            pass
         return secret_path.read_text(encoding="utf-8").strip()
 
     generated = secrets.token_urlsafe(48)
     secret_path.write_text(generated + "\n", encoding="utf-8")
+    try:
+        os.chmod(secret_path, 0o600)
+    except OSError:
+        pass
     return generated
 
 
@@ -118,6 +147,17 @@ monitor_service = MultiUserMonitorService(
     poll_seconds=10,
 )
 telegram_store = TelegramStore(database)
+price_alert_store = PriceAlertStore(database)
+exchange_credential_store = ExchangeCredentialStore(
+    database,
+    STORAGE_SECRET,
+)
+blofin_execution_market = BloFinFuturesMarketData()
+exchange_execution_service = BloFinExecutionService(
+    database,
+    exchange_credential_store,
+    blofin_execution_market,
+)
 telegram_service = TelegramBotService(
     telegram_store,
     TelegramConfig.from_environment(),
@@ -125,6 +165,8 @@ telegram_service = TelegramBotService(
     email_sender=email_sender,
     workspace_manager=workspace_manager,
     market=market,
+    exchange_credential_store=exchange_credential_store,
+    price_alert_store=price_alert_store,
 )
 
 GREEN = "#00e676"
@@ -177,12 +219,136 @@ def input_price(value: Decimal) -> float:
     return float(value)
 
 
+
+def _canonical_chart_symbol(value: object) -> str:
+    """Normalize Binance/BloFin instrument spellings for chart matching."""
+    normalized = str(value or "").strip().upper()
+    for suffix in ("-SWAP", "_SWAP"):
+        if normalized.endswith(suffix):
+            normalized = normalized[: -len(suffix)]
+    return "".join(
+        character
+        for character in normalized
+        if character.isalnum()
+    )
+
+
+def _chart_decimal(value: object, default: str = "0") -> Decimal:
+    try:
+        result = Decimal(str(value))
+        if result.is_finite():
+            return result
+    except Exception:
+        pass
+    return Decimal(default)
+
+
+def blofin_chart_positions(
+    positions: list[dict[str, object]] | None,
+    symbol: str,
+) -> list[dict[str, object]]:
+    """
+    Normalize live BloFin futures positions for read-only chart overlays.
+
+    This deliberately does not convert them into paper TradeDatabase rows.
+    Exchange position values remain authoritative and are never persisted in
+    the virtual ledger.
+    """
+    wanted = _canonical_chart_symbol(symbol)
+    normalized: list[dict[str, object]] = []
+
+    for item in positions or []:
+        if _canonical_chart_symbol(item.get("instId")) != wanted:
+            continue
+
+        raw_size = _chart_decimal(item.get("positions"))
+        if raw_size == 0:
+            continue
+
+        position_side = str(
+            item.get("positionSide") or "net"
+        ).strip().lower()
+        side = position_side
+        if position_side == "net":
+            side = "short" if raw_size < 0 else "long"
+        if side not in {"long", "short"}:
+            side = "short" if raw_size < 0 else "long"
+
+        average = _chart_decimal(item.get("averagePrice"))
+        mark = _chart_decimal(item.get("markPrice"))
+        liquidation = _chart_decimal(item.get("liquidationPrice"))
+        pnl = _chart_decimal(item.get("unrealizedPnl"))
+        leverage = _chart_decimal(item.get("leverage"), "1")
+
+        normalized.append(
+            {
+                "id": str(
+                    item.get("positionId")
+                    or item.get("instId")
+                    or f"{wanted}-{side}"
+                ),
+                "instrument": str(item.get("instId") or symbol),
+                "side": side,
+                "position_side": position_side,
+                "size": abs(raw_size),
+                "average_price": average,
+                "mark_price": mark,
+                "liquidation_price": liquidation,
+                "unrealized_pnl": pnl,
+                "leverage": leverage,
+                "margin_mode": str(
+                    item.get("marginMode") or "cross"
+                ).strip().lower(),
+            }
+        )
+
+    return normalized
+
+
+
+def blofin_chart_tpsl_orders(
+    orders: list[dict[str, object]] | None,
+    symbol: str,
+    position_side: str,
+) -> list[dict[str, object]]:
+    """
+    Return active BloFin TP/SL orders belonging to one chart position.
+
+    Net-mode positions match net TP/SL orders. Hedge-mode long/short positions
+    only receive TP/SL orders for that same position side.
+    """
+    wanted = _canonical_chart_symbol(symbol)
+    wanted_side = str(position_side or "net").strip().lower()
+    result: list[dict[str, object]] = []
+
+    for item in orders or []:
+        if _canonical_chart_symbol(item.get("instId")) != wanted:
+            continue
+
+        item_side = str(
+            item.get("positionSide") or "net"
+        ).strip().lower()
+        if item_side != wanted_side:
+            continue
+
+        state = str(item.get("state") or "live").strip().lower()
+        if state not in {"live", "effective"}:
+            continue
+
+        result.append(dict(item))
+
+    return result
+
+
 def chart_figure(
     symbol: str,
     interval: str,
     trade: dict | None = None,
     calculation: dict | None = None,
     trades_snapshot: list[dict] | None = None,
+    price_alerts_snapshot: list[object] | None = None,
+    blofin_positions_snapshot: list[dict[str, object]] | None = None,
+    blofin_tpsl_snapshot: list[dict[str, object]] | None = None,
     liquidity_mode: str = "Order book",
     liquidity_bins: int = 48,
     show_liquidity: bool = True,
@@ -718,6 +884,17 @@ def chart_figure(
     selected_trade_id = trade.get("id") if trade else None
     if trades_snapshot is None:
         trades_snapshot = []
+    if price_alerts_snapshot is None:
+        price_alerts_snapshot = []
+    if blofin_positions_snapshot is None:
+        blofin_positions_snapshot = []
+    if blofin_tpsl_snapshot is None:
+        blofin_tpsl_snapshot = []
+
+    symbol_blofin_positions = blofin_chart_positions(
+        blofin_positions_snapshot,
+        symbol,
+    )
 
     symbol_trades = [
         item
@@ -728,6 +905,11 @@ def chart_figure(
         item
         for item in symbol_trades
         if item.get("status") == "open"
+    ]
+    symbol_pending_orders = [
+        item
+        for item in symbol_trades
+        if item.get("status") == "pending"
     ]
 
     def timestamp_ms(value: str | None) -> int | None:
@@ -752,6 +934,199 @@ def chart_figure(
     total_margin = Decimal("0")
     total_stop_risk = Decimal("0")
     position_rows: list[str] = []
+
+    for index, position in enumerate(
+        symbol_blofin_positions,
+        start=1,
+    ):
+        entry = Decimal(str(position["average_price"]))
+        mark_price = Decimal(str(position["mark_price"]))
+        liquidation = Decimal(str(position["liquidation_price"]))
+        pnl = Decimal(str(position["unrealized_pnl"]))
+        side = str(position["side"]).upper()
+        size = Decimal(str(position["size"]))
+        leverage = Decimal(str(position["leverage"]))
+        margin_mode = str(position["margin_mode"]).upper()
+        short_id = str(position["id"])[:8]
+
+        # Entry is the primary visual indicator that a real BloFin position
+        # exists on this market.
+        if entry > 0:
+            entry_color = (
+                "#ffb74d" if side == "LONG" else "#ff8a65"
+            )
+            pnl_prefix = "+" if pnl >= 0 else ""
+            fig.add_hline(
+                y=float(entry),
+                line_width=2.4,
+                line_color=entry_color,
+                line_dash="solid",
+                opacity=0.95,
+                annotation_text=(
+                    f"BLOFIN {side} · E {format_price(entry)} · "
+                    f"{leverage:g}x · {size:g} contracts · "
+                    f"PnL {pnl_prefix}{pnl:,.2f} USDT"
+                ),
+                annotation_position=(
+                    "top left"
+                    if index % 2
+                    else "bottom left"
+                ),
+                annotation_font_size=10,
+                annotation_font_color=entry_color,
+            )
+
+        # BloFin mark price can differ slightly from the public candle close.
+        # Showing it separately makes the exchange PnL source explicit.
+        if mark_price > 0:
+            fig.add_hline(
+                y=float(mark_price),
+                line_width=1.2,
+                line_color="#29b6f6",
+                line_dash="dot",
+                opacity=0.75,
+                annotation_text=(
+                    f"BLOFIN MARK · {format_price(mark_price)}"
+                ),
+                annotation_position="bottom right",
+                annotation_font_size=9,
+                annotation_font_color="#29b6f6",
+            )
+
+        if liquidation > 0:
+            fig.add_hline(
+                y=float(liquidation),
+                line_width=1.5,
+                line_color="#ff1744",
+                line_dash="dash",
+                opacity=0.8,
+                annotation_text=(
+                    f"BLOFIN LIQ · {format_price(liquidation)} · "
+                    f"{margin_mode}"
+                ),
+                annotation_position="bottom left",
+                annotation_font_size=9,
+                annotation_font_color="#ff5252",
+            )
+
+        matching_tpsl = blofin_chart_tpsl_orders(
+            blofin_tpsl_snapshot,
+            str(position["instrument"]),
+            str(position["position_side"]),
+        )
+        drawn_tpsl_levels: set[tuple[str, Decimal, str]] = set()
+
+        for tpsl_index, tpsl in enumerate(
+            matching_tpsl,
+            start=1,
+        ):
+            for kind, field, trigger_type_field, color in (
+                (
+                    "TP",
+                    "tpTriggerPrice",
+                    "tpTriggerPriceType",
+                    GREEN,
+                ),
+                (
+                    "SL",
+                    "slTriggerPrice",
+                    "slTriggerPriceType",
+                    "#ff5252",
+                ),
+            ):
+                trigger_price = _chart_decimal(tpsl.get(field))
+                if trigger_price <= 0:
+                    continue
+
+                trigger_type = str(
+                    tpsl.get(trigger_type_field) or "last"
+                ).strip().upper()
+                key = (kind, trigger_price, trigger_type)
+                if key in drawn_tpsl_levels:
+                    continue
+                drawn_tpsl_levels.add(key)
+
+                tpsl_id = str(
+                    tpsl.get("tpslId")
+                    or tpsl.get("clientOrderId")
+                    or ""
+                )[:6]
+                id_suffix = f" · {tpsl_id}" if tpsl_id else ""
+
+                fig.add_hline(
+                    y=float(trigger_price),
+                    line_width=1.8,
+                    line_color=color,
+                    line_dash="dash",
+                    opacity=0.95,
+                    annotation_text=(
+                        f"BLOFIN {kind} · "
+                        f"{format_price(trigger_price)} · "
+                        f"{trigger_type}{id_suffix}"
+                    ),
+                    annotation_position=(
+                        "top right"
+                        if (tpsl_index + index) % 2
+                        else "bottom right"
+                    ),
+                    annotation_font_size=10,
+                    annotation_font_color=color,
+                )
+
+    for index, item in enumerate(symbol_pending_orders, start=1):
+        limit_price = Decimal(str(item["entry_price"]))
+        short_id = str(item["id"])[:6]
+        is_selected = item.get("id") == selected_trade_id
+        fig.add_hline(
+            y=float(limit_price),
+            line_width=3 if is_selected else 1.5,
+            line_color="#f7c948",
+            line_dash="dot",
+            opacity=1.0 if is_selected else 0.75,
+            annotation_text=(
+                f"{short_id} LIMIT · {format_price(limit_price)}"
+            ),
+            annotation_position=(
+                "top right" if index % 2 else "bottom right"
+            ),
+            annotation_font_size=10,
+            annotation_font_color="#f7c948",
+        )
+
+    symbol_active_alerts = [
+        item
+        for item in price_alerts_snapshot
+        if (
+            str(getattr(item, "symbol", "")).upper() == symbol
+            and str(getattr(item, "status", "")).lower() == "active"
+        )
+    ]
+
+    for index, item in enumerate(symbol_active_alerts, start=1):
+        target_price = Decimal(str(getattr(item, "target_price")))
+        direction = str(getattr(item, "direction", "above")).lower()
+        short_id = str(getattr(item, "id", ""))[:6]
+        note = str(getattr(item, "note", "") or "").strip()
+        line_color = "#c77dff" if direction == "above" else "#ff9ff3"
+        direction_label = "ALERT ABOVE" if direction == "above" else "ALERT BELOW"
+        note_suffix = f" · {note}" if note else ""
+
+        fig.add_hline(
+            y=float(target_price),
+            line_width=1.6,
+            line_color=line_color,
+            line_dash="dot",
+            opacity=0.9,
+            annotation_text=(
+                f"{short_id} {direction_label} · "
+                f"{format_price(target_price)}{note_suffix}"
+            ),
+            annotation_position=(
+                "top left" if index % 2 else "bottom left"
+            ),
+            annotation_font_size=10,
+            annotation_font_color=line_color,
+        )
 
     # Draw live risk levels and statistics for each open position.
     for index, item in enumerate(symbol_open_trades, start=1):
@@ -862,6 +1237,10 @@ def chart_figure(
     # so it cannot affect time-axis autorange or cover the liquidity panel.
     trade_window_count = 0
     for timeline_trade in symbol_trades:
+        if timeline_trade.get("status") in {
+            "pending", "cancelled", "rejected"
+        }:
+            continue
         visible_window = clipped_trade_window(
             timeline_trade,
             visible_start_ms=visible_start_ms,
@@ -917,6 +1296,10 @@ def chart_figure(
     # filtered to the visible candle window so they cannot stretch the x-axis.
     lifecycle_count = 0
     for item in symbol_trades:
+        if item.get("status") in {
+            "pending", "cancelled", "rejected"
+        }:
+            continue
         opened_at = item.get("opened_at")
         closed_at = (
             item.get("trigger_candle_close_time")
@@ -1219,6 +1602,20 @@ def chart_figure(
         if symbol_open_trades
         else ""
     )
+    if symbol_active_alerts:
+        title_suffix += f" · {len(symbol_active_alerts)} alert"
+        if len(symbol_active_alerts) != 1:
+            title_suffix += "s"
+    if symbol_blofin_positions:
+        title_suffix += (
+            f" · {len(symbol_blofin_positions)} BloFin position"
+        )
+        if len(symbol_blofin_positions) != 1:
+            title_suffix += "s"
+    if symbol_pending_orders:
+        title_suffix += f" · {len(symbol_pending_orders)} pending limit"
+        if len(symbol_pending_orders) != 1:
+            title_suffix += "s"
     if trade_window_count:
         title_suffix += f" · {trade_window_count} trade window"
         if trade_window_count != 1:
@@ -1376,19 +1773,122 @@ def portfolio_range_selector() -> dict[str, object]:
     }
 
 
+
+def _portfolio_from_date_utc(
+    from_date: object,
+) -> datetime | None:
+    if from_date in (None, ""):
+        return None
+    try:
+        return datetime.strptime(
+            str(from_date),
+            "%Y-%m-%d",
+        ).replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _portfolio_timestamp_utc(
+    value: object,
+) -> datetime | None:
+    if value in (None, ""):
+        return None
+    try:
+        raw = str(value).strip()
+        if raw.isdigit():
+            milliseconds = int(raw)
+            if milliseconds < 10_000_000_000:
+                milliseconds *= 1000
+            return datetime.fromtimestamp(
+                milliseconds / 1000,
+                tz=timezone.utc,
+            )
+        parsed = datetime.fromisoformat(raw)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _portfolio_in_date_range(
+    timestamp: object,
+    from_date: object,
+) -> bool:
+    threshold = _portfolio_from_date_utc(from_date)
+    if threshold is None:
+        return True
+    parsed = _portfolio_timestamp_utc(timestamp)
+    return parsed is not None and parsed >= threshold
+
+
+
+def _portfolio_chart_mode(value: object) -> str:
+    mode = str(value or "portfolio_size").strip().lower()
+    return mode if mode in {"portfolio_size", "gain_pct"} else "portfolio_size"
+
+
+def _gain_since_baseline(
+    value: object,
+    baseline: Decimal | None,
+) -> float:
+    current = _blofin_decimal(value)
+    if baseline is None or baseline == 0:
+        return 0.0
+    return float(((current / baseline) - Decimal("1")) * Decimal("100"))
+
+
+def _first_portfolio_baseline(
+    series: list[tuple[object, object]],
+) -> Decimal | None:
+    ordered: list[tuple[datetime, Decimal]] = []
+    for timestamp, value in series:
+        parsed = _portfolio_timestamp_utc(timestamp)
+        amount = _blofin_decimal(value)
+        if parsed is None or amount <= 0:
+            continue
+        ordered.append((parsed, amount))
+    if not ordered:
+        return None
+    ordered.sort(key=lambda item: item[0])
+    return ordered[0][1]
+
+
 def portfolio_yield_figure(
     db_instance: TradeDatabase,
     live_state: dict[str, object],
+    *,
+    from_date: str | None = None,
+    chart_mode: str = "portfolio_size",
 ) -> go.Figure:
     """
-    Build a cash-flow-adjusted portfolio performance chart.
+    Build a Paper-only portfolio chart.
 
-    Realized return comes from trade-close events. Deposits/withdrawals appear
-    as markers but do not count as trading return. Live samples persist in the
-    user's workspace and survive browser restarts.
+    `portfolio_size` plots Paper capital/equity in USDT.
+    `gain_pct` rebases the first available Paper portfolio value at/after the
+    saved From date to 0.00% and plots percentage change from that baseline.
+
+    BloFin data is never accepted by this function.
     """
-    history = db_instance.portfolio_history()
-    snapshots_raw = list(live_state.get("snapshots", []))
+    mode = _portfolio_chart_mode(chart_mode)
+
+    history = [
+        point
+        for point in db_instance.portfolio_history()
+        if _portfolio_in_date_range(
+            point.get("timestamp"),
+            from_date,
+        )
+    ]
+    snapshots_raw = [
+        item
+        for item in list(live_state.get("snapshots", []))
+        if isinstance(item, dict)
+        and _portfolio_in_date_range(
+            item.get("timestamp"),
+            from_date,
+        )
+    ]
 
     snapshots_by_time = {
         str(item["timestamp"]): item
@@ -1400,150 +1900,168 @@ def portfolio_yield_figure(
         key=lambda item: str(item["timestamp"]),
     )
 
-    historical_x = [point.get("timestamp") for point in history]
-    historical_yield = [
-        float(point.get("yield_pct", 0))
+    historical_x = [
+        point.get("timestamp")
         for point in history
     ]
-    historical_capital = [
-        float(point.get("capital", 0))
+    historical_values = [
+        _blofin_decimal(point.get("capital"))
         for point in history
     ]
     historical_labels = [
-        point.get("label", "Event")
+        str(point.get("label") or "Paper event")
         for point in history
     ]
-    historical_types = [
-        point.get("event_type", "trade")
-        for point in history
+
+    live_x = [
+        snapshot.get("timestamp")
+        for snapshot in snapshots
     ]
-    historical_cashflows = [
-        float(point.get("cash_flow", 0))
-        for point in history
+    live_values = [
+        _blofin_decimal(snapshot.get("live_equity"))
+        for snapshot in snapshots
     ]
+    live_unrealized = [
+        _blofin_decimal(snapshot.get("unrealized_pnl"))
+        for snapshot in snapshots
+    ]
+
+    baseline = _first_portfolio_baseline(
+        list(zip(historical_x, historical_values))
+        + list(zip(live_x, live_values))
+    )
+
+    if mode == "gain_pct":
+        historical_y = [
+            _gain_since_baseline(value, baseline)
+            for value in historical_values
+        ]
+        live_y = [
+            _gain_since_baseline(value, baseline)
+            for value in live_values
+        ]
+        y_title = "% gain since start"
+        value_suffix = "%"
+        title_metric = "% gain since start"
+    else:
+        historical_y = [
+            float(value)
+            for value in historical_values
+        ]
+        live_y = [
+            float(value)
+            for value in live_values
+        ]
+        y_title = "Paper portfolio size (USDT)"
+        value_suffix = " USDT"
+        title_metric = "portfolio size"
 
     fig = go.Figure()
-    fig.add_trace(
-        go.Scatter(
-            x=historical_x,
-            y=historical_yield,
-            mode="lines+markers",
-            name="Realized return",
-            line=dict(color="#90a4ae", dash="dot", width=2),
-            marker=dict(
-                size=[
-                    10 if event_type == "capital" else 7
-                    for event_type in historical_types
-                ],
-                symbol=[
-                    "diamond"
-                    if event_type == "capital"
-                    else "circle"
-                    for event_type in historical_types
-                ],
-            ),
-            customdata=list(
-                zip(
-                    historical_capital,
-                    historical_labels,
-                    historical_types,
-                    historical_cashflows,
-                )
-            ),
-            hovertemplate=(
-                "%{x}<br>"
-                "Realized return: %{y:.3f}%<br>"
-                "Capital: %{customdata[0]:,.2f} USDT<br>"
-                "%{customdata[1]}<br>"
-                "Type: %{customdata[2]}<br>"
-                "Cash flow: %{customdata[3]:+,.2f} USDT"
-                "<extra></extra>"
-            ),
-            connectgaps=False,
+
+    if historical_x:
+        fig.add_trace(
+            go.Scatter(
+                x=historical_x,
+                y=historical_y,
+                mode="lines+markers",
+                name=(
+                    "Paper history gain"
+                    if mode == "gain_pct"
+                    else "Paper portfolio history"
+                ),
+                line=dict(
+                    color="#90a4ae",
+                    dash="dot",
+                    width=2,
+                ),
+                marker=dict(size=7),
+                customdata=list(
+                    zip(
+                        historical_values,
+                        historical_labels,
+                    )
+                ),
+                hovertemplate=(
+                    "%{x}<br>"
+                    + (
+                        "Gain since start: %{y:+.3f}%<br>"
+                        if mode == "gain_pct"
+                        else "Portfolio size: %{y:,.2f} USDT<br>"
+                    )
+                    + "Portfolio value: %{customdata[0]:,.2f} USDT<br>"
+                    + "%{customdata[1]}"
+                    + "<extra></extra>"
+                ),
+                connectgaps=False,
+            )
         )
-    )
 
-    live_yield_values: list[float] = []
-    unrealized_values: list[float] = []
-    if snapshots:
-        live_x = [snapshot["timestamp"] for snapshot in snapshots]
-        live_yield_values = [
-            float(snapshot["live_yield_pct"])
-            for snapshot in snapshots
-        ]
-        unrealized_values = [
-            float(snapshot["unrealized_pnl"])
-            for snapshot in snapshots
-        ]
-        equity = [
-            float(snapshot["live_equity"])
-            for snapshot in snapshots
-        ]
-
+    if live_x:
         fig.add_trace(
             go.Scatter(
                 x=live_x,
-                y=live_yield_values,
-                mode="lines+markers" if len(snapshots) == 1 else "lines",
-                name="Live return",
+                y=live_y,
+                mode=(
+                    "lines+markers"
+                    if len(live_x) == 1
+                    else "lines"
+                ),
+                name=(
+                    "Paper live gain"
+                    if mode == "gain_pct"
+                    else "Paper live equity"
+                ),
                 line=dict(color=GREEN, width=3),
                 marker=dict(size=7),
-                customdata=list(zip(equity, unrealized_values)),
-                hovertemplate=(
-                    "%{x}<br>"
-                    "Live return: %{y:.3f}%<br>"
-                    "Equity: %{customdata[0]:,.2f} USDT<br>"
-                    "Unrealized: %{customdata[1]:+,.2f} USDT"
-                    "<extra></extra>"
+                customdata=list(
+                    zip(
+                        live_values,
+                        live_unrealized,
+                    )
                 ),
-                connectgaps=False,
-            )
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=live_x,
-                y=unrealized_values,
-                mode="lines+markers" if len(snapshots) == 1 else "lines",
-                name="Unrealized PnL",
-                yaxis="y2",
-                line=dict(color="#4fc3f7", width=2),
-                marker=dict(size=6),
                 hovertemplate=(
                     "%{x}<br>"
-                    "Unrealized PnL: %{y:+,.2f} USDT"
-                    "<extra></extra>"
+                    + (
+                        "Gain since start: %{y:+.3f}%<br>"
+                        if mode == "gain_pct"
+                        else "Portfolio size: %{y:,.2f} USDT<br>"
+                    )
+                    + "Equity: %{customdata[0]:,.2f} USDT<br>"
+                    + "Unrealized: %{customdata[1]:+,.2f} USDT"
+                    + "<extra></extra>"
                 ),
                 connectgaps=False,
             )
         )
 
-    yield_range = _axis_range(
-        historical_yield + live_yield_values,
-        0.25,
-    )
-    pnl_range = _axis_range(unrealized_values, 1.0)
+    if mode == "gain_pct":
+        fig.add_hline(
+            y=0,
+            line_color="#607d8b",
+            line_width=1,
+            line_dash="dash",
+        )
 
-    fig.add_hline(
-        y=0,
-        line_color="#607d8b",
-        line_width=1,
-        line_dash="dash",
-    )
     fig.update_layout(
         template="plotly_dark",
         paper_bgcolor=BG,
         plot_bgcolor=BG,
         height=430,
-        margin=dict(l=15, r=20, t=88, b=30),
+        margin=dict(l=55, r=25, t=80, b=45),
         title=(
-            "Portfolio performance · cash-flow-adjusted return "
-            "+ persistent live PnL"
+            f"Paper {title_metric}"
+            + (
+                f" · from {from_date}"
+                if from_date
+                else " · all history"
+            )
+            + " · Paper-only"
         ),
         font=dict(color="#dfffea"),
         hovermode="x unified",
         legend=dict(
             orientation="h",
-            y=1.18,
+            y=1.16,
             x=0,
             xanchor="left",
             yanchor="top",
@@ -1556,20 +2074,12 @@ def portfolio_yield_figure(
             rangeslider=dict(visible=False),
         ),
         yaxis=dict(
-            title="Time-weighted return (%)",
-            range=yield_range,
+            title=y_title,
             fixedrange=False,
+            ticksuffix=("%" if mode == "gain_pct" else ""),
         ),
-        yaxis2=dict(
-            title="Unrealized PnL (USDT)",
-            overlaying="y",
-            side="right",
-            showgrid=False,
-            range=pnl_range,
-            fixedrange=False,
-        ),
-        uirevision=f"portfolio-{db_instance.path}",
-        datarevision=len(snapshots),
+        uirevision=f"portfolio-paper-{mode}-{from_date or 'all'}",
+        datarevision=len(history) + len(snapshots),
     )
     return fig
 
@@ -1598,8 +2108,13 @@ def render_metrics(
             False,
         ),
         (
-            "Open stop risk",
+            "Reserved stop risk",
             f"{money(account['open_stop_risk'])} USDT",
+            False,
+        ),
+        (
+            "Pending limit orders",
+            str(account.get("pending_order_count", 0)),
             False,
         ),
         (
@@ -1673,10 +2188,646 @@ def render_live_portfolio_metrics(
                 ui.label(value).classes(value_class)
 
 
+def render_blofin_account_metrics(
+    snapshot: BloFinAccountSnapshot | None,
+    error: str | None = None,
+) -> None:
+    """Render exchange-authoritative funds without mixing the paper ledger."""
+    if snapshot is None:
+        with ui.card().classes("w-full p-4 border border-yellow-800"):
+            ui.label("BLOFIN ACCOUNT").classes("caption text-yellow-300")
+            ui.label(
+                error
+                or "Waiting for an authenticated BloFin balance refresh..."
+            ).classes("text-sm text-yellow-200")
+        return
+
+    currency = snapshot.currency
+    values = (
+        ("Portfolio value", snapshot.total_equity, "USD", False),
+        (
+            "BloFin available equity",
+            snapshot.available_equity,
+            currency,
+            False,
+        ),
+        ("BloFin cash balance", snapshot.cash_balance, currency, False),
+        (
+            "Margin frozen for orders",
+            snapshot.order_frozen,
+            currency,
+            False,
+        ),
+        (
+            "BloFin unrealized PnL",
+            snapshot.unrealized_pnl,
+            currency,
+            snapshot.unrealized_pnl < 0,
+        ),
+    )
+    with ui.column().classes("w-full gap-2"):
+        ui.label(
+            f"BLOFIN {snapshot.environment.upper()} · EXCHANGE-AUTHORITATIVE"
+        ).classes("caption text-orange-300")
+        with ui.row().classes("w-full gap-4 flex-wrap"):
+            for label, amount, unit, negative in values:
+                with ui.card().classes("grow p-4 min-w-44"):
+                    ui.label(label).classes("caption")
+                    value_class = (
+                        "text-2xl font-bold text-red-400"
+                        if negative
+                        else "text-2xl font-bold text-orange-300"
+                    )
+                    ui.label(f"{money(amount)} {unit}").classes(
+                        value_class
+                    )
+        ui.label(
+            f"Fetched {snapshot.fetched_at} · paper balances are hidden in "
+            "this mode · orders route to BloFin when LIVE trading is enabled"
+        ).classes("text-xs text-gray-400")
+
+
+def _blofin_decimal(value: object) -> Decimal:
+    try:
+        result = Decimal(str(value or "0"))
+        return result if result.is_finite() else Decimal("0")
+    except Exception:
+        return Decimal("0")
+
+
+def _blofin_time(value: object) -> str:
+    try:
+        return datetime.fromtimestamp(
+            int(str(value)) / 1000,
+            timezone.utc,
+        ).isoformat(timespec="seconds")
+    except Exception:
+        return "—"
+
+
+def render_blofin_positions(
+    positions: list[dict[str, object]],
+    orders: list[dict[str, object]] | None = None,
+    *,
+    error: str | None = None,
+    on_close_position: Callable[[dict[str, object]], Awaitable[None]] | None = None,
+    on_cancel_order: Callable[[dict[str, object]], Awaitable[None]] | None = None,
+) -> None:
+    """Render exchange-authoritative BloFin positions and active orders."""
+    ui.label("BLOFIN OPEN POSITIONS").classes("caption text-orange-300")
+    if error:
+        ui.label(error).classes("text-sm text-red-300")
+        return
+    position_rows = []
+    for item in positions:
+        raw_size = _blofin_decimal(item.get("positions"))
+        position_side = str(item.get("positionSide") or "net").lower()
+        trade_side = position_side
+        if position_side == "net":
+            trade_side = "short" if raw_size < 0 else "long"
+        position_rows.append({
+            "id": str(item.get("positionId") or item.get("instId")),
+            "instrument": str(item.get("instId") or "—"),
+            "side": trade_side.upper(), "trade_side": trade_side,
+            "position_side": position_side, "raw_size": format(raw_size, "f"),
+            "size": format(abs(raw_size), "f"),
+            "average": str(item.get("averagePrice") or "—"),
+            "mark": str(item.get("markPrice") or "—"),
+            "unrealized": signed_money(_blofin_decimal(item.get("unrealizedPnl"))),
+            "leverage": f"{item.get('leverage') or '—'}x",
+            "margin": str(item.get("marginMode") or "—").upper(),
+            "margin_mode": str(item.get("marginMode") or "cross").lower(),
+            "liquidation": str(item.get("liquidationPrice") or "—"),
+        })
+    columns = [{"name": f, "label": l, "field": f, "align": "left", "sortable": True}
+        for f,l in (("instrument","Instrument"),("side","Side"),("size","Contracts"),
+        ("average","Average price"),("mark","Mark price"),("unrealized","Unrealized PnL"),
+        ("leverage","Leverage"),("margin","Margin"),("liquidation","Liquidation"))]
+    if on_close_position is not None:
+        columns.append({"name":"action","label":"Action","field":"action","align":"right","sortable":False})
+    position_table = ui.table(columns=columns, rows=position_rows, row_key="id").props("dense flat bordered wrap-cells").classes("w-full")
+    if on_close_position is not None:
+        position_table.add_slot("body-cell-action", r"""
+            <q-td :props="props">
+              <q-btn dense unelevated no-caps color="negative" icon="close"
+                label="Close at market" @click.stop="$parent.$emit('blofin_close', props.row)" />
+            </q-td>
+        """)
+        async def close_event(event) -> None:
+            payload = event.args[0] if isinstance(event.args, list) and event.args else event.args
+            if isinstance(payload, dict):
+                await on_close_position(payload)
+        position_table.on("blofin_close", close_event)
+    if not position_rows:
+        ui.label("No open BloFin futures positions.").classes("text-sm text-gray-400")
+    if orders is None:
+        return
+    ui.label("BLOFIN ACTIVE ORDERS").classes("caption text-orange-300 mt-3")
+    order_rows=[{"id":str(i.get("orderId") or i.get("clientOrderId")),"order_id":str(i.get("orderId") or ""),
+      "instrument":str(i.get("instId") or "—"),"side":str(i.get("side") or "—").upper(),
+      "type":str(i.get("orderType") or "—").upper(),"price":str(i.get("price") or "MARKET"),
+      "size":str(i.get("size") or "0"),"filled":str(i.get("filledSize") or "0"),
+      "state":str(i.get("state") or "—").upper(),"created":_blofin_time(i.get("createTime"))} for i in orders]
+    order_columns=[{"name":f,"label":l,"field":f,"align":"left","sortable":True}
+      for f,l in (("instrument","Instrument"),("side","Side"),("type","Type"),("price","Price"),
+      ("size","Size"),("filled","Filled"),("state","State"),("created","Created"))]
+    if on_cancel_order is not None:
+        order_columns.append({"name":"action","label":"Action","field":"action","align":"right","sortable":False})
+    order_table=ui.table(columns=order_columns,rows=order_rows,row_key="id").props("dense flat bordered wrap-cells").classes("w-full")
+    if on_cancel_order is not None:
+        order_table.add_slot("body-cell-action", r"""
+            <q-td :props="props">
+              <q-btn dense outline no-caps color="warning" icon="cancel"
+                label="Cancel" @click.stop="$parent.$emit('blofin_cancel', props.row)" />
+            </q-td>
+        """)
+        async def cancel_event(event) -> None:
+            payload = event.args[0] if isinstance(event.args,list) and event.args else event.args
+            if isinstance(payload,dict): await on_cancel_order(payload)
+        order_table.on("blofin_cancel",cancel_event)
+    if not order_rows: ui.label("No active BloFin orders.").classes("text-sm text-gray-400")
+
+
+
+def _account_history_begin_ms(value: object) -> int | None:
+    if value in (None, ""):
+        return None
+    try:
+        parsed = datetime.strptime(
+            str(value),
+            "%Y-%m-%d",
+        ).replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp() * 1000)
+    except (TypeError, ValueError):
+        return None
+
+
+def _account_history_in_range(
+    timestamp: object,
+    from_date: object,
+) -> bool:
+    begin_ms = _account_history_begin_ms(from_date)
+    if begin_ms is None:
+        return True
+    if timestamp in (None, ""):
+        return False
+
+    try:
+        raw = str(timestamp).strip()
+        if raw.isdigit():
+            numeric = int(raw)
+            if numeric < 10_000_000_000:
+                numeric *= 1000
+            return numeric >= begin_ms
+
+        parsed = datetime.fromisoformat(raw)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(
+            parsed.astimezone(timezone.utc).timestamp() * 1000
+        ) >= begin_ms
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def render_blofin_history(
+    history: list[dict[str, object]],
+    *,
+    error: str | None = None,
+    from_date: str | None = None,
+) -> None:
+    ui.label("BLOFIN POSITION HISTORY").classes(
+        "caption text-orange-300"
+    )
+    if error:
+        ui.label(error).classes("text-sm text-red-300")
+        return
+    # BloFin history has already been filtered by the private client on the
+    # documented `updateTime` field after newest-first pagination. Render the
+    # exact returned set here without a second transformation.
+    filtered_history = list(history)
+
+    if from_date:
+        ui.label(
+            f"Filtered by BloFin Updated time from {from_date} · "
+            f"{len(filtered_history)} record"
+            f"{'s' if len(filtered_history) != 1 else ''}"
+        ).classes("text-xs text-gray-400")
+
+    rows = [
+        {
+            "id": str(item.get("historyId") or item.get("positionId")),
+            "updated": _blofin_time(item.get("updateTime")),
+            "instrument": str(item.get("instId") or "—"),
+            "side": str(item.get("side") or item.get("positionSide") or "—").upper(),
+            "quantity": str(item.get("closePositions") or "0"),
+            "open": str(item.get("openAveragePrice") or "—"),
+            "close": str(item.get("closeAveragePrice") or "—"),
+            "pnl": signed_money(_blofin_decimal(item.get("realizedPnl"))),
+            "fee": money(_blofin_decimal(item.get("fee"))),
+        }
+        for item in filtered_history
+    ]
+    columns = [
+        {
+            "name": field,
+            "label": label,
+            "field": field,
+            "align": "left",
+            "sortable": True,
+        }
+        for field, label in (
+            ("updated", "Updated"),
+            ("instrument", "Instrument"),
+            ("side", "Side"),
+            ("quantity", "Closed contracts"),
+            ("open", "Open average"),
+            ("close", "Close average"),
+            ("pnl", "Realized PnL"),
+            ("fee", "Fee"),
+        )
+    ]
+    ui.table(
+        columns=columns,
+        rows=rows,
+        row_key="id",
+    ).props(
+        "dense flat bordered wrap-cells rows-per-page-options='[10,20,50,100]'"
+    ).classes("w-full")
+    if not rows:
+        ui.label("No recent BloFin position history.").classes(
+            "text-sm text-gray-400"
+        )
+
+
+def blofin_equity_history_points(
+    history: list[dict[str, object]],
+    snapshot: BloFinAccountSnapshot | None,
+    *,
+    from_date: str | None = None,
+) -> list[dict[str, object]]:
+    """
+    Reconstruct an exchange-only realized-equity curve.
+
+    BloFin exposes closed-position realizedPnl, fee and updateTime, but not a
+    historical totalEquity time series on the positions-history endpoint.
+    Work backwards from today's realized equity, then replay those exchange
+    deltas chronologically. No Paper rows or Paper snapshots are involved.
+    """
+    if snapshot is None:
+        return []
+
+    threshold = _portfolio_from_date_utc(from_date)
+    events: list[tuple[datetime, Decimal, dict[str, object]]] = []
+
+    for item in history:
+        updated = _portfolio_timestamp_utc(
+            item.get("updateTime")
+            or item.get("createTime")
+        )
+        if updated is None:
+            continue
+        if threshold is not None and updated < threshold:
+            continue
+
+        realized_pnl = _blofin_decimal(item.get("realizedPnl"))
+        fee = _blofin_decimal(item.get("fee"))
+        # BloFin presents fee separately in position history; fees are signed
+        # values in the API/UI, so adding them produces the cash-equity delta.
+        net_delta = realized_pnl + fee
+        events.append((updated, net_delta, item))
+
+    events.sort(key=lambda row: row[0])
+
+    current_realized_equity = (
+        snapshot.total_equity - snapshot.unrealized_pnl
+    )
+    total_event_delta = sum(
+        (event[1] for event in events),
+        Decimal("0"),
+    )
+    running = current_realized_equity - total_event_delta
+
+    if threshold is not None:
+        baseline_time = threshold
+    elif events:
+        baseline_time = events[0][0] - timedelta(seconds=1)
+    else:
+        baseline_time = _portfolio_timestamp_utc(
+            snapshot.fetched_at
+        ) or datetime.now(timezone.utc)
+
+    points: list[dict[str, object]] = [
+        {
+            "timestamp": baseline_time.isoformat(timespec="seconds"),
+            "portfolio_value": running,
+            "source": "history_baseline",
+            "label": (
+                f"BloFin baseline from {from_date}"
+                if from_date
+                else "BloFin pre-history baseline"
+            ),
+        }
+    ]
+
+    for updated, net_delta, item in events:
+        running += net_delta
+        instrument = str(item.get("instId") or "BloFin")
+        points.append(
+            {
+                "timestamp": updated.isoformat(timespec="seconds"),
+                "portfolio_value": running,
+                "source": "position_history",
+                "label": (
+                    f"{instrument} · realized "
+                    f"{signed_money(_blofin_decimal(item.get('realizedPnl')))} "
+                    f"· fee {signed_money(_blofin_decimal(item.get('fee')))}"
+                ),
+            }
+        )
+
+    return points
+
+
+
+def blofin_equity_figure(
+    history: list[dict[str, object]],
+    samples: list[dict[str, object]],
+    snapshot: BloFinAccountSnapshot | None,
+    *,
+    from_date: str | None = None,
+    chart_mode: str = "portfolio_size",
+) -> go.Figure:
+    """
+    Build a BloFin-only historical + live portfolio chart.
+
+    `portfolio_size` plots exchange equity in USDT.
+    `gain_pct` rebases the first BloFin point inside the saved From-date range
+    to 0.00% and plots percentage change from that baseline.
+
+    Paper data is never accepted by this function.
+    """
+    mode = _portfolio_chart_mode(chart_mode)
+
+    historical = blofin_equity_history_points(
+        history,
+        snapshot,
+        from_date=from_date,
+    )
+    live_samples = [
+        item
+        for item in samples
+        if isinstance(item, dict)
+        and _portfolio_in_date_range(
+            item.get("timestamp"),
+            from_date,
+        )
+    ]
+
+    live_by_time = {
+        str(item.get("timestamp")): item
+        for item in live_samples
+        if item.get("timestamp")
+    }
+    live_samples = [
+        live_by_time[key]
+        for key in sorted(live_by_time)
+    ]
+
+    baseline_candidates: list[tuple[object, object]] = [
+        (
+            item.get("timestamp"),
+            item.get("portfolio_value"),
+        )
+        for item in historical
+    ]
+    baseline_candidates.extend(
+        (
+            item.get("timestamp"),
+            item.get("portfolio_value"),
+        )
+        for item in live_samples
+    )
+    if snapshot is not None:
+        baseline_candidates.append(
+            (snapshot.fetched_at, snapshot.total_equity)
+        )
+
+    baseline = _first_portfolio_baseline(
+        baseline_candidates
+    )
+
+    def display_value(value: object) -> float:
+        if mode == "gain_pct":
+            return _gain_since_baseline(value, baseline)
+        return float(_blofin_decimal(value))
+
+    figure = go.Figure()
+
+    if historical:
+        figure.add_trace(
+            go.Scatter(
+                x=[
+                    item["timestamp"]
+                    for item in historical
+                ],
+                y=[
+                    display_value(item["portfolio_value"])
+                    for item in historical
+                ],
+                mode="lines+markers",
+                name=(
+                    "BloFin history gain"
+                    if mode == "gain_pct"
+                    else "BloFin history"
+                ),
+                line=dict(
+                    color="#ffb74d",
+                    width=2,
+                    dash="dot",
+                ),
+                marker=dict(size=7),
+                customdata=[
+                    [
+                        float(
+                            _blofin_decimal(
+                                item["portfolio_value"]
+                            )
+                        ),
+                        str(item.get("label") or ""),
+                    ]
+                    for item in historical
+                ],
+                hovertemplate=(
+                    "%{x}<br>"
+                    + (
+                        "Gain since start: %{y:+.3f}%<br>"
+                        if mode == "gain_pct"
+                        else "Reconstructed equity: %{y:,.4f} USDT<br>"
+                    )
+                    + "Equity: %{customdata[0]:,.4f} USDT<br>"
+                    + "%{customdata[1]}"
+                    + "<extra></extra>"
+                ),
+                connectgaps=False,
+            )
+        )
+
+    if live_samples:
+        figure.add_trace(
+            go.Scatter(
+                x=[
+                    item["timestamp"]
+                    for item in live_samples
+                ],
+                y=[
+                    display_value(item["portfolio_value"])
+                    for item in live_samples
+                ],
+                mode=(
+                    "lines+markers"
+                    if len(live_samples) == 1
+                    else "lines"
+                ),
+                name=(
+                    "BloFin live gain"
+                    if mode == "gain_pct"
+                    else "BloFin live total equity"
+                ),
+                line=dict(color="#ff9800", width=3),
+                marker=dict(size=7),
+                customdata=[
+                    float(
+                        _blofin_decimal(
+                            item["portfolio_value"]
+                        )
+                    )
+                    for item in live_samples
+                ],
+                hovertemplate=(
+                    "%{x}<br>"
+                    + (
+                        "Gain since start: %{y:+.3f}%<br>"
+                        if mode == "gain_pct"
+                        else "Live total equity: %{y:,.4f} USDT<br>"
+                    )
+                    + "Equity: %{customdata:,.4f} USDT"
+                    + "<extra></extra>"
+                ),
+                connectgaps=False,
+            )
+        )
+
+    if snapshot is not None:
+        current_timestamp = snapshot.fetched_at
+        if _portfolio_in_date_range(
+            current_timestamp,
+            from_date,
+        ):
+            figure.add_trace(
+                go.Scatter(
+                    x=[current_timestamp],
+                    y=[
+                        display_value(
+                            snapshot.total_equity
+                        )
+                    ],
+                    mode="markers",
+                    name=(
+                        "BloFin current gain"
+                        if mode == "gain_pct"
+                        else "BloFin current equity"
+                    ),
+                    marker=dict(
+                        size=10,
+                        symbol="diamond",
+                    ),
+                    customdata=[
+                        float(snapshot.total_equity)
+                    ],
+                    hovertemplate=(
+                        "%{x}<br>"
+                        + (
+                            "Gain since start: %{y:+.3f}%<br>"
+                            if mode == "gain_pct"
+                            else "Current total equity: %{y:,.4f} USDT<br>"
+                        )
+                        + "Equity: %{customdata:,.4f} USDT"
+                        + "<extra></extra>"
+                    ),
+                )
+            )
+
+    if mode == "gain_pct":
+        figure.add_hline(
+            y=0,
+            line_color="#607d8b",
+            line_width=1,
+            line_dash="dash",
+        )
+
+    figure.update_layout(
+        template="plotly_dark",
+        paper_bgcolor=BG,
+        plot_bgcolor=BG,
+        height=430,
+        margin=dict(l=55, r=25, t=80, b=45),
+        title=(
+            "BloFin "
+            + (
+                "% gain since start"
+                if mode == "gain_pct"
+                else "portfolio size"
+            )
+            + (
+                f" · from {from_date}"
+                if from_date
+                else " · all history"
+            )
+            + " · exchange-only"
+        ),
+        font=dict(color="#dfffea"),
+        hovermode="x unified",
+        legend=dict(
+            orientation="h",
+            y=1.16,
+            x=0,
+            xanchor="left",
+            yanchor="top",
+        ),
+        xaxis=dict(
+            title="Time",
+            type="date",
+            autorange=True,
+            rangeselector=portfolio_range_selector(),
+            rangeslider=dict(visible=False),
+        ),
+        yaxis=dict(
+            title=(
+                "% gain since start"
+                if mode == "gain_pct"
+                else "BloFin portfolio size (USDT)"
+            ),
+            fixedrange=False,
+            ticksuffix=("%" if mode == "gain_pct" else ""),
+        ),
+        uirevision=f"portfolio-blofin-{mode}-{from_date or 'all'}",
+        datarevision=len(historical) + len(live_samples),
+    )
+    return figure
+
+
 
 def render_trades_table(
     db_instance: TradeDatabase,
     live_state: dict[str, object],
+    on_market_close: (
+        Callable[[dict[str, object]], Awaitable[None]] | None
+    ) = None,
+    on_order_cancel: (
+        Callable[[dict[str, object]], Awaitable[None]] | None
+    ) = None,
+    statuses: set[str] | None = None,
 ) -> None:
     """
     Render the user's complete trade ledger from the current database state.
@@ -1699,6 +2850,11 @@ def render_trades_table(
         }
 
     trades = list(reversed(db_instance.list_trades()))
+    if statuses is not None:
+        trades = [
+            trade for trade in trades
+            if str(trade.get("status")) in statuses
+        ]
     rows: list[dict[str, object]] = []
     for trade in trades:
         mark = live_marks.get(str(trade["id"]), {})
@@ -1709,6 +2865,20 @@ def render_trades_table(
                 "symbol": trade["symbol"],
                 "side": str(trade["side"]).upper(),
                 "status": str(trade["status"]).upper(),
+                "execution_mode": str(
+                    trade.get("execution_mode") or "paper"
+                ).replace("_", " ").upper(),
+                "order_type": str(
+                    trade.get("order_type") or "market"
+                ).upper(),
+                "margin_mode": str(
+                    trade.get("margin_mode") or "cross"
+                ).upper(),
+                "position_side": str(
+                    trade.get("position_side") or trade.get("side") or "net"
+                ).upper(),
+                "filled": trade.get("filled_quantity") or trade.get("quantity"),
+                "remaining": trade.get("remaining_quantity") or "0",
                 "entry": trade["entry_price"],
                 "mark": mark.get("mark_price") or "—",
                 "stop": trade["stop_loss"],
@@ -1728,16 +2898,29 @@ def render_trades_table(
     open_count = sum(
         1 for trade in trades if trade.get("status") == "open"
     )
-    ui.label(
-        f"{len(rows)} trade{'s' if len(rows) != 1 else ''} in ledger"
-        f" · {open_count} open"
-    ).classes("text-xs text-gray-400 mb-2")
+    pending_count = sum(
+        1 for trade in trades if trade.get("status") == "pending"
+    )
+    count_text = (
+        f"{open_count} open position"
+        f"{'s' if open_count != 1 else ''}"
+        if statuses == {"open"}
+        else (
+            f"{len(rows)} trade{'s' if len(rows) != 1 else ''} in ledger"
+            f" · {open_count} open · {pending_count} pending"
+        )
+    )
+    ui.label(count_text).classes("text-xs text-gray-400 mb-2")
 
     if not rows:
         with ui.card().classes(
             "w-full p-5 border border-dashed border-green-900"
         ):
-            ui.label("No trades found for this account.").classes(
+            ui.label(
+                "No open positions."
+                if statuses == {"open"}
+                else "No trades found for this account."
+            ).classes(
                 "text-gray-400 text-center"
             )
         return
@@ -1755,11 +2938,17 @@ def render_trades_table(
             ("symbol", "Symbol"),
             ("side", "Side"),
             ("status", "Status"),
+            ("execution_mode", "Platform"),
+            ("order_type", "Order type"),
+            ("margin_mode", "Margin"),
+            ("position_side", "Position side"),
             ("entry", "Entry"),
             ("mark", "Mark"),
             ("stop", "Stop"),
             ("target", "Target"),
             ("qty", "Quantity"),
+            ("filled", "Filled"),
+            ("remaining", "Remaining"),
             ("unrealized", "Unrealized"),
             ("tp_estimate", "TP estimate"),
             ("exit", "Exit"),
@@ -1768,6 +2957,15 @@ def render_trades_table(
             ("edited", "Edited"),
         )
     ]
+    columns.append(
+        {
+            "name": "action",
+            "label": "Action",
+            "field": "action",
+            "align": "right",
+            "sortable": False,
+        }
+    )
 
     ledger_table = ui.table(
         columns=columns,
@@ -1778,6 +2976,56 @@ def render_trades_table(
         "dense flat bordered wrap-cells "
         "rows-per-page-options='[5,10,20,50]'"
     )
+    if on_market_close is not None or on_order_cancel is not None:
+        ledger_table.add_slot(
+            "body-cell-action",
+            r"""
+            <q-td :props="props">
+              <q-btn
+                v-if="props.row.status === 'OPEN'"
+                dense unelevated no-caps
+                color="negative"
+                icon="close"
+                label="Close at market"
+                @click.stop="$parent.$emit('market_close', props.row)"
+              />
+              <q-btn
+                v-else-if="props.row.status === 'PENDING'"
+                dense outline no-caps
+                color="warning"
+                icon="cancel"
+                label="Cancel order"
+                @click.stop="$parent.$emit('order_cancel', props.row)"
+              />
+              <span v-else class="text-grey-7">—</span>
+            </q-td>
+            """,
+        )
+
+        async def handle_market_close(event) -> None:
+            payload = event.args
+            if isinstance(payload, list) and payload:
+                payload = payload[0]
+            if not isinstance(payload, dict):
+                ui.notify("Could not identify this trade.", type="negative")
+                return
+            await on_market_close(payload)
+
+        if on_market_close is not None:
+            ledger_table.on("market_close", handle_market_close)
+
+        async def handle_order_cancel(event) -> None:
+            payload = event.args
+            if isinstance(payload, list) and payload:
+                payload = payload[0]
+            if not isinstance(payload, dict):
+                ui.notify("Could not identify this order.", type="negative")
+                return
+            if on_order_cancel is not None:
+                await on_order_cancel(payload)
+
+        if on_order_cancel is not None:
+            ledger_table.on("order_cancel", handle_order_cancel)
 
 
 
@@ -1955,6 +3203,23 @@ def apply_theme() -> None:
     }}
     .trade-ledger-table td {{
         color: #dfffea;
+        white-space: nowrap;
+    }}
+
+    .capital-ledger-table {{
+        overflow-x: auto;
+        border: 1px solid rgba(0, 230, 118, .20);
+        border-radius: 10px;
+    }}
+    .capital-ledger-table table {{
+        min-width: 820px;
+    }}
+    .capital-ledger-table thead tr {{
+        background: rgba(0, 230, 118, .075);
+    }}
+    .capital-ledger-table th {{
+        color: #8fffb2;
+        font-weight: 700;
         white-space: nowrap;
     }}
 
@@ -2262,10 +3527,62 @@ def setup_account_page() -> None:
 
 
 @ui.page("/")
-def index() -> None:
+def index(client: Client) -> None:
     # NiceGUI 3 requires all page-specific UI creation to happen inside
     # a page function when @ui.page is used.
     apply_theme()
+
+    page_timers: list[tuple[object, bool]] = []
+
+    def page_timer(
+        interval: float,
+        callback,
+        *,
+        once: bool = False,
+        immediate: bool = True,
+    ):
+        # Always parent timers directly to the page client instead of a tab,
+        # refreshable panel, or other element that may later be deleted.
+        with client:
+            timer = ui.timer(
+                interval,
+                callback,
+                once=once,
+                immediate=immediate,
+            )
+        page_timers.append((timer, once))
+        return timer
+
+    def pause_page_timers() -> None:
+        for timer, once in list(page_timers):
+            try:
+                if once:
+                    timer.cancel()
+                else:
+                    timer.deactivate()
+            except Exception:
+                pass
+
+    def resume_page_timers() -> None:
+        for timer, once in list(page_timers):
+            if once:
+                continue
+            try:
+                timer.activate()
+            except Exception:
+                pass
+
+    def cancel_page_timers() -> None:
+        for timer, _once in list(page_timers):
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+        page_timers.clear()
+
+    client.on_disconnect(pause_page_timers)
+    client.on_connect(resume_page_timers)
+    client.on_delete(cancel_page_timers)
     user = authenticated_user()
     if user is None:
         ui.navigate.to("/login")
@@ -2282,59 +3599,224 @@ def index() -> None:
     ledger_live_state: dict[str, object] = {
         "prices": {},
         "summary": None,
-        "snapshots": workspace.portfolio.list(),
+        "snapshots": workspace.portfolio.list_for_chart(),
     }
+    trade_action_hooks: dict[str, object] = {}
+    blofin_action_hooks: dict[str, object] = {}
+
+    async def dispatch_blofin_close(row: dict[str, object]) -> None:
+        handler = blofin_action_hooks.get("request_close_position")
+        if callable(handler):
+            await handler(row); return
+        ui.notify("BloFin controls are still loading.", type="warning")
+
+    async def dispatch_blofin_cancel(row: dict[str, object]) -> None:
+        handler = blofin_action_hooks.get("request_cancel_order")
+        if callable(handler):
+            await handler(row); return
+        ui.notify("BloFin controls are still loading.", type="warning")
+
+    async def dispatch_market_close(row: dict[str, object]) -> None:
+        handler = trade_action_hooks.get("request_market_close")
+        if callable(handler):
+            await handler(row)
+            return
+        ui.notify(
+            "The trade controls are still loading. Please try again.",
+            type="warning",
+        )
+
+    async def dispatch_order_cancel(row: dict[str, object]) -> None:
+        handler = trade_action_hooks.get("request_order_cancel")
+        if callable(handler):
+            await handler(row)
+            return
+        ui.notify(
+            "The order controls are still loading. Please try again.",
+            type="warning",
+        )
 
     # Refreshable wrappers are created per page/client. Keeping them local
     # prevents one user's refresh from touching another user's UI instance.
     @ui.refreshable
     def user_metrics() -> None:
-        render_metrics(db, ledger_live_state)
+        if state.get("execution_mode") == "blofin_live":
+            render_blofin_account_metrics(
+                blofin_account_state.get("snapshot"),
+                str(blofin_account_state.get("error") or "") or None,
+            )
+        else:
+            render_metrics(db, ledger_live_state)
 
     @ui.refreshable
     def user_live_portfolio_metrics() -> None:
-        render_live_portfolio_metrics(db, ledger_live_state)
+        if state.get("execution_mode") == "blofin_live":
+            render_blofin_account_metrics(
+                blofin_account_state.get("snapshot"),
+                str(blofin_account_state.get("error") or "") or None,
+            )
+        else:
+            render_live_portfolio_metrics(db, ledger_live_state)
+
+    @ui.refreshable
+    def calculator_funding_source() -> None:
+        """Show which account balance will fund the next calculation."""
+        with ui.card().classes(
+            "w-full p-3 border border-green-900 bg-green-950/20"
+        ):
+            if state.get("execution_mode") == "blofin_live":
+                snapshot = blofin_account_state.get("snapshot")
+                ui.label("BLOFIN REAL API FUNDING").classes("caption")
+                if snapshot is None:
+                    ui.label("Exchange balance unavailable").classes(
+                        "text-lg font-bold text-red-300"
+                    )
+                    error = str(blofin_account_state.get("error") or "")
+                    if error:
+                        ui.label(error).classes("text-xs text-red-300")
+                    return
+                ui.label(
+                    f"{money(snapshot.available_equity)} USDT available"
+                ).classes("text-lg font-bold text-green-400")
+                ui.label(
+                    f"Total exchange equity: "
+                    f"{money(snapshot.total_equity)} USDT"
+                ).classes("text-xs text-gray-300")
+                return
+
+            account = db.account_summary()
+            ui.label("PAPER MODE FUNDING").classes("caption")
+            ui.label(
+                f"{money(account['sizing_capital'])} USDT available"
+            ).classes("text-lg font-bold text-green-400")
+            ui.label(
+                "Position sizing uses the virtual paper ledger."
+            ).classes("text-xs text-gray-300")
 
     @ui.refreshable
     def user_trades_table() -> None:
-        render_trades_table(db, ledger_live_state)
+        if state.get("execution_mode") == "blofin_live":
+            render_blofin_positions(
+                list(blofin_account_state.get("positions") or []),
+                list(blofin_account_state.get("orders") or []),
+                error=str(blofin_account_state.get("error") or "") or None,
+                on_close_position=dispatch_blofin_close,
+                on_cancel_order=dispatch_blofin_cancel,
+            )
+            render_blofin_history(
+                list(blofin_account_state.get("history") or []),
+                error=str(blofin_account_state.get("error") or "") or None,
+                from_date=state.get("account_history_from"),
+            )
+        else:
+            render_trades_table(
+                db,
+                ledger_live_state,
+                on_market_close=dispatch_market_close,
+                on_order_cancel=dispatch_order_cancel,
+            )
+
+    @ui.refreshable
+    def user_open_trades_table() -> None:
+        if state.get("execution_mode") == "blofin_live":
+            render_blofin_positions(
+                list(blofin_account_state.get("positions") or []),
+                error=str(blofin_account_state.get("error") or "") or None,
+            )
+        else:
+            render_trades_table(
+                db,
+                ledger_live_state,
+                on_market_close=dispatch_market_close,
+                statuses={"open"},
+            )
+
+    @ui.refreshable
+    def user_account_summary_cards() -> None:
+        if state.get("execution_mode") == "blofin_live":
+            render_blofin_account_metrics(
+                blofin_account_state.get("snapshot"),
+                str(blofin_account_state.get("error") or "") or None,
+            )
+            return
+        account_summary = db.account_summary()
+        with ui.row().classes("w-full gap-4 flex-wrap"):
+            for label, value in (
+                (
+                    "Paper starting capital",
+                    f"{money(account_summary['initial_capital'])} USDT",
+                ),
+                (
+                    "Paper deposits",
+                    f"{money(account_summary['total_deposits'])} USDT",
+                ),
+                (
+                    "Paper withdrawals",
+                    f"{money(account_summary['total_withdrawals'])} USDT",
+                ),
+                (
+                    "Paper realized capital",
+                    f"{money(account_summary['realized_capital'])} USDT",
+                ),
+            ):
+                with ui.card().classes("grow min-w-44 p-4"):
+                    ui.label(label).classes("caption")
+                    ui.label(value).classes("metric")
 
     @ui.refreshable
     def user_capital_ledger() -> None:
+        if state.get("execution_mode") == "blofin_live":
+            render_blofin_history(
+                list(blofin_account_state.get("history") or []),
+                error=str(blofin_account_state.get("error") or "") or None,
+                from_date=state.get("account_history_from"),
+            )
+            return
         rows = []
-        for item in reversed(db.list_capital_transactions()):
+        for item in db.list_capital_ledger():
+            if not _account_history_in_range(
+                item.get("timestamp"),
+                state.get("account_history_from"),
+            ):
+                continue
             rows.append(
                 {
+                    "id": item["id"],
                     "time": item["timestamp"],
-                    "type": item["kind"],
-                    "amount": item["amount"],
+                    "type": item.get("label") or item["kind"].title(),
+                    "amount": signed_money(item["signed_amount"]),
                     "note": item.get("note") or "—",
-                    "capital_after": item[
-                        "realized_capital_after"
-                    ],
+                    "capital_after": money(
+                        item["realized_capital_after"]
+                    ),
                 }
             )
-        ui.aggrid(
+
+        columns = [
             {
-                "columnDefs": [
-                    {
-                        "field": key,
-                        "headerName": key.replace("_", " ").title(),
-                        "sortable": True,
-                        "resizable": True,
-                    }
-                    for key in (
-                        "time",
-                        "type",
-                        "amount",
-                        "note",
-                        "capital_after",
-                    )
-                ],
-                "rowData": rows,
-            },
-            theme="balham-dark",
-        ).classes("w-full h-72")
+                "name": field,
+                "label": label,
+                "field": field,
+                "align": "left",
+                "sortable": True,
+            }
+            for field, label in (
+                ("time", "Time"),
+                ("type", "Type"),
+                ("amount", "Amount (USDT)"),
+                ("note", "Note"),
+                ("capital_after", "Capital after"),
+            )
+        ]
+        ui.table(
+            columns=columns,
+            rows=rows,
+            row_key="id",
+        ).props(
+            "dense flat bordered wrap-cells "
+            "rows-per-page-options='[10,20,50]'"
+        ).classes("w-full capital-ledger-table")
+
 
     @ui.refreshable
     def user_telegram_panel() -> None:
@@ -2344,8 +3826,8 @@ def index() -> None:
             )
             ui.label(
                 "Connect a private Telegram chat to receive automatic "
-                "messages when a virtual trade reaches stop loss or "
-                "take profit. This works even while you are logged out."
+                "messages for Paper/BloFin trade events and one-shot price "
+                "levels. Price alerts keep running while you are logged out."
             ).classes("text-sm text-gray-400")
 
             if not telegram_service.enabled:
@@ -2402,22 +3884,21 @@ def index() -> None:
             ).classes("text-xs text-gray-400")
 
             notifications_toggle = ui.switch(
-                "SL/TP notifications",
+                "Paper + BloFin alerts (fills and SL/TP)",
                 value=connection.notifications_enabled,
             )
 
-            def change_notification_state(event) -> None:
+            def change_notification_state(_event) -> None:
                 telegram_store.set_notifications_enabled(
                     user.id,
-                    bool(event.value),
+                    bool(notifications_toggle.value),
                 )
                 ui.notify(
                     "Telegram notifications updated.",
                     type="positive",
                 )
 
-            notifications_toggle.on(
-                "update:model-value",
+            notifications_toggle.on_value_change(
                 change_notification_state,
             )
 
@@ -2448,12 +3929,534 @@ def index() -> None:
                     icon="link_off",
                 ).props("outline color=negative")
 
-    saved = settings_store.load()
+    price_alert_ui_hooks: dict[str, object] = {}
+
+    async def refresh_price_alert_chart() -> None:
+        refresh_handler = price_alert_ui_hooks.get("refresh_chart")
+        if callable(refresh_handler):
+            await refresh_handler(notify_on_error=False)
+
+    @ui.refreshable
+    def user_price_alerts_panel() -> None:
+        with ui.card().classes("w-full p-5 border border-green-900"):
+            ui.label("PRICE ALERTS").classes(
+                "text-lg font-bold text-green-400"
+            )
+            ui.label(
+                "Set a one-shot level and receive a Telegram message when "
+                "the market reaches it. Uses the same public price source "
+                "as the Market Chart and runs while you are offline."
+            ).classes("text-sm text-gray-400")
+
+            connection = telegram_store.get_connection(user.id)
+            if connection is None:
+                ui.label(
+                    "Connect Telegram in Account → Integrations before "
+                    "creating price alerts."
+                ).classes("text-sm text-yellow-300 mt-2")
+                return
+
+            alerts = price_alert_store.list_user(user.id, limit=100)
+            with ui.row().classes("w-full gap-3 items-end flex-wrap mt-2"):
+                alert_symbol = ui.input(
+                    "Ticker",
+                    value=state.get("symbol") or "BTCUSDT",
+                ).props("outlined dense").classes("w-40")
+                alert_direction = ui.select(
+                    {"above": "Above", "below": "Below"},
+                    value="above",
+                    label="Direction",
+                ).props("outlined dense").classes("w-36")
+                alert_target = ui.input(
+                    "Target price",
+                    placeholder="e.g. 70000",
+                ).props("outlined dense").classes("w-44")
+                alert_note = ui.input(
+                    "Note (optional)",
+                ).props("outlined dense").classes("min-w-52")
+
+                async def create_price_alert() -> None:
+                    try:
+                        symbol_value = normalize_alert_symbol(
+                            str(alert_symbol.value or "")
+                        )
+                        current = await asyncio.to_thread(
+                            market.last_price,
+                            symbol_value,
+                        )
+                        alert = await asyncio.to_thread(
+                            price_alert_store.create,
+                            user_id=user.id,
+                            symbol=symbol_value,
+                            direction=str(
+                                alert_direction.value or "above"
+                            ),
+                            target_price=alert_target.value,
+                            current_price=current,
+                            note=str(alert_note.value or ""),
+                        )
+                        ui.notify(
+                            f"Alert {alert.id[:8]} armed for "
+                            f"{alert.symbol}.",
+                            type="positive",
+                        )
+                        user_price_alerts_panel.refresh()
+                        await refresh_price_alert_chart()
+                    except Exception as exc:
+                        ui.notify(str(exc), type="negative")
+
+                ui.button(
+                    "Set price alert",
+                    on_click=create_price_alert,
+                    icon="notifications_active",
+                ).props("unelevated")
+
+            rows = []
+            for item in alerts:
+                rows.append(
+                    {
+                        "id": item.id[:8],
+                        "symbol": item.symbol,
+                        "direction": item.direction.upper(),
+                        "target": format_price(item.target_price),
+                        "status": item.status.upper(),
+                        "triggered": (
+                            item.triggered_at or "—"
+                        ),
+                        "observed": (
+                            format_price(item.triggered_price)
+                            if item.triggered_price is not None
+                            else "—"
+                        ),
+                        "note": item.note or "—",
+                    }
+                )
+            if rows:
+                columns = [
+                    {
+                        "name": name,
+                        "label": label,
+                        "field": name,
+                        "align": "left",
+                        "sortable": True,
+                    }
+                    for name, label in (
+                        ("id", "ID"),
+                        ("symbol", "Ticker"),
+                        ("direction", "Direction"),
+                        ("target", "Target"),
+                        ("status", "Status"),
+                        ("triggered", "Triggered"),
+                        ("observed", "Observed"),
+                        ("note", "Note"),
+                    )
+                ]
+                ui.table(
+                    columns=columns,
+                    rows=rows,
+                    row_key="id",
+                ).props(
+                    "dense flat bordered wrap-cells "
+                    "rows-per-page-options='[10,20,50]'"
+                ).classes("w-full mt-3")
+
+                option_map = {
+                    item.id: (
+                        f"{item.id[:8]} · {item.symbol} · "
+                        f"{item.direction} {format_price(item.target_price)} "
+                        f"· {item.status}"
+                    )
+                    for item in alerts
+                }
+                manage_alert = ui.select(
+                    option_map,
+                    label="Manage alert",
+                    clearable=True,
+                ).props("outlined dense").classes("w-full max-w-xl mt-3")
+
+                async def rearm_alert() -> None:
+                    alert_id = manage_alert.value
+                    if not alert_id:
+                        ui.notify("Select an alert first.", type="warning")
+                        return
+                    item = price_alert_store.get(user.id, alert_id)
+                    if item is None:
+                        user_price_alerts_panel.refresh()
+                        return
+                    try:
+                        current = await asyncio.to_thread(
+                            market.last_price,
+                            item.symbol,
+                        )
+                        await asyncio.to_thread(
+                            price_alert_store.set_enabled,
+                            user_id=user.id,
+                            alert_id=item.id,
+                            enabled=True,
+                            current_price=current,
+                        )
+                        ui.notify(
+                            f"Alert {item.id[:8]} re-armed.",
+                            type="positive",
+                        )
+                        user_price_alerts_panel.refresh()
+                        await refresh_price_alert_chart()
+                    except Exception as exc:
+                        ui.notify(str(exc), type="negative")
+
+                async def disable_alert() -> None:
+                    alert_id = manage_alert.value
+                    if not alert_id:
+                        ui.notify("Select an alert first.", type="warning")
+                        return
+                    price_alert_store.set_enabled(
+                        user_id=user.id,
+                        alert_id=alert_id,
+                        enabled=False,
+                    )
+                    ui.notify("Price alert disabled.", type="positive")
+                    user_price_alerts_panel.refresh()
+                    await refresh_price_alert_chart()
+
+                async def delete_alert() -> None:
+                    alert_id = manage_alert.value
+                    if not alert_id:
+                        ui.notify("Select an alert first.", type="warning")
+                        return
+                    price_alert_store.delete(
+                        user_id=user.id,
+                        alert_id=alert_id,
+                    )
+                    ui.notify("Price alert deleted.", type="positive")
+                    user_price_alerts_panel.refresh()
+                    await refresh_price_alert_chart()
+
+                with ui.row().classes("gap-2 mt-2"):
+                    ui.button(
+                        "Re-arm",
+                        on_click=rearm_alert,
+                        icon="restart_alt",
+                    ).props("outline")
+                    ui.button(
+                        "Disable",
+                        on_click=disable_alert,
+                        icon="notifications_off",
+                    ).props("outline")
+                    ui.button(
+                        "Delete",
+                        on_click=delete_alert,
+                        icon="delete",
+                    ).props("outline color=negative")
+            else:
+                ui.label("No price alerts yet.").classes(
+                    "text-sm text-gray-500 mt-3"
+                )
+
+    @ui.refreshable
+    def user_blofin_credentials_panel() -> None:
+        with ui.card().classes("w-full max-w-2xl p-5"):
+            ui.label("BLOFIN API CONNECTION").classes(
+                "text-lg font-bold text-green-400"
+            )
+            ui.label(
+                "SERVER LIVE EXECUTION: ENABLED"
+                if BLOFIN_LIVE_TRADING_SERVER_ENABLED
+                else "SERVER LIVE EXECUTION: DISABLED"
+            ).classes(
+                "text-xs font-bold text-red-300"
+                if BLOFIN_LIVE_TRADING_SERVER_ENABLED
+                else "text-xs font-bold text-yellow-300"
+            )
+            ui.label(
+                "Credentials are encrypted at rest with the server-side "
+                "APP_STORAGE_SECRET. Secrets are never displayed again after "
+                "saving. LIVE trading requires verification plus the explicit "
+                "real-trading switch below."
+            ).classes("text-sm text-gray-400")
+            ui.label(
+                "Do not grant TRANSFER or withdrawal access. Use HTTPS and an "
+                "IP-bound BloFin key. Test with small sizes first."
+            ).classes("text-xs text-yellow-300")
+
+            removal_state: dict[str, str | None] = {"environment": None}
+            with ui.dialog() as remove_credentials_dialog:
+                with ui.card().classes("w-full max-w-md p-5"):
+                    ui.label("Remove saved BloFin credentials?").classes(
+                        "text-lg font-bold text-red-400"
+                    )
+                    ui.label(
+                        "The encrypted API key, secret and passphrase will be "
+                        "permanently deleted from Position Control."
+                    ).classes("text-sm text-gray-400")
+
+                    async def confirm_remove_credentials() -> None:
+                        env = removal_state.get("environment")
+                        if not env:
+                            remove_credentials_dialog.close()
+                            return
+                        try:
+                            await asyncio.to_thread(
+                                exchange_credential_store.delete_connection,
+                                user_id=user.id,
+                                exchange="blofin",
+                                environment=env,
+                            )
+                            if env == "live":
+                                blofin_account_state["snapshot"] = None
+                                blofin_account_state["error"] = None
+                                persist(execution_mode="paper")
+                                execution_mode_i.value = "paper"
+                                execution_mode_i.update()
+                                execution_mode_status.set_text(
+                                    "Paper mode active · the saved BloFin LIVE "
+                                    "connection was removed."
+                                )
+                                user_metrics.refresh()
+                                user_live_portfolio_metrics.refresh()
+                            remove_credentials_dialog.close()
+                            ui.notify(
+                                f"BloFin {env} credentials removed.",
+                                type="positive",
+                            )
+                            user_blofin_credentials_panel.refresh()
+                        except Exception as exc:
+                            ui.notify(str(exc), type="negative")
+
+                    with ui.row().classes("w-full justify-end gap-3"):
+                        ui.button(
+                            "Keep credentials",
+                            on_click=remove_credentials_dialog.close,
+                        ).props("outline")
+                        ui.button(
+                            "Remove permanently",
+                            on_click=confirm_remove_credentials,
+                            icon="key_off",
+                        ).props("unelevated color=negative")
+
+            saved_connections = exchange_credential_store.list_for_user(
+                user.id
+            )
+            if saved_connections:
+                with ui.column().classes("w-full gap-2 my-2"):
+                    for connection in saved_connections:
+                        with ui.row().classes(
+                            "w-full items-center justify-between gap-3 "
+                            "border border-green-900 rounded p-3"
+                        ):
+                            with ui.column().classes("gap-0"):
+                                ui.label(
+                                    f"BloFin {connection.environment.upper()} · "
+                                    f"{connection.api_key_hint}"
+                                ).classes("font-bold text-green-300")
+                                ui.label(
+                                    "Permissions: "
+                                    + ", ".join(connection.permissions)
+                                    + (
+                                        " · LIVE ORDER PLACEMENT ENABLED"
+                                        if connection.trading_enabled
+                                        else " · order placement disabled"
+                                    )
+                                ).classes("text-xs text-gray-400")
+                                ui.label(
+                                    f"Updated {connection.updated_at}"
+                                ).classes("text-xs text-gray-500")
+                                ui.label(
+                                    (
+                                        "Authenticated connection verified "
+                                        f"{connection.last_verified_at}"
+                                        if connection.last_verified_at
+                                        else "Not verified · use Test connection"
+                                    )
+                                ).classes(
+                                    "text-xs text-green-400"
+                                    if connection.last_verified_at
+                                    else "text-xs text-yellow-300"
+                                )
+
+                            def request_remove_connection(
+                                env=connection.environment,
+                            ) -> None:
+                                removal_state["environment"] = env
+                                remove_credentials_dialog.open()
+
+                            async def test_saved_connection(
+                                env=connection.environment,
+                            ) -> None:
+                                try:
+                                    key_info, snapshot = await asyncio.to_thread(
+                                        verify_blofin_connection,
+                                        env,
+                                    )
+                                    if env == "live":
+                                        blofin_account_state["snapshot"] = snapshot
+                                        blofin_account_state["error"] = None
+                                    access = (
+                                        "READ only"
+                                        if key_info.read_only
+                                        else "READ + TRADE"
+                                    )
+                                    ip_status = (
+                                        f"{len(key_info.bound_ips)} bound IP(s)"
+                                        if key_info.bound_ips
+                                        else "no bound IP"
+                                    )
+                                    ui.notify(
+                                        f"BloFin {env} verified · {access} · "
+                                        f"{ip_status} · available equity "
+                                        f"{money(snapshot.available_equity)} "
+                                        f"{snapshot.currency}",
+                                        type="positive",
+                                    )
+                                    user_blofin_credentials_panel.refresh()
+                                    user_metrics.refresh()
+                                    user_live_portfolio_metrics.refresh()
+                                except Exception as exc:
+                                    ui.notify(str(exc), type="negative")
+
+                            with ui.row().classes("gap-2"):
+                                ui.button(
+                                    "Test connection",
+                                    on_click=test_saved_connection,
+                                    icon="verified_user",
+                                ).props("outline dense")
+                                ui.button(
+                                    "Remove",
+                                    on_click=request_remove_connection,
+                                    icon="key_off",
+                                ).props("outline color=negative dense")
+
+                            if connection.environment == "live":
+                                async def toggle_live_trading(
+                                    enabled: bool, env=connection.environment
+                                ) -> None:
+                                    try:
+                                        result = await asyncio.to_thread(
+                                            exchange_credential_store.set_trading_enabled,
+                                            user_id=user.id, exchange="blofin",
+                                            environment=env, enabled=enabled,
+                                        )
+                                        ui.notify(
+                                            "REAL BloFin order placement ENABLED." if result.trading_enabled
+                                            else "BloFin order placement disabled.",
+                                            type="warning" if result.trading_enabled else "positive",
+                                        )
+                                        user_blofin_credentials_panel.refresh()
+                                    except Exception as exc:
+                                        ui.notify(str(exc), type="negative")
+                                live_switch = ui.switch(
+                                    "Enable REAL BloFin order placement",
+                                    value=connection.trading_enabled,
+                                ).classes("text-red-300")
+                                if not BLOFIN_LIVE_TRADING_SERVER_ENABLED:
+                                    live_switch.disable()
+                                    ui.label(
+                                        "Set BLOFIN_LIVE_TRADING_SERVER_ENABLED=1 in .env and restart before enabling real order placement."
+                                    ).classes("text-xs text-yellow-300")
+                                async def live_trading_changed(
+                                    _event=None,
+                                    sw=live_switch,
+                                ) -> None:
+                                    # Stay inside the NiceGUI client context so
+                                    # ui.notify and refreshable UI are safe.
+                                    await toggle_live_trading(bool(sw.value))
+
+                                live_switch.on_value_change(
+                                    live_trading_changed
+                                )
+
+            environment_i = ui.select(
+                {"demo": "Demo trading", "live": "Live account"},
+                value="demo",
+                label="BloFin environment",
+            ).props("outlined").classes("w-full")
+            permissions_i = ui.select(
+                ["READ", "TRADE"],
+                value=["READ"],
+                label="Permissions present on this key",
+                multiple=True,
+            ).props("outlined use-chips").classes("w-full")
+            api_key_i = ui.input(
+                "API key",
+                password=True,
+                password_toggle_button=True,
+            ).props("outlined autocomplete=off").classes("w-full")
+            api_secret_i = ui.input(
+                "Secret key",
+                password=True,
+                password_toggle_button=True,
+            ).props("outlined autocomplete=new-password").classes("w-full")
+            passphrase_i = ui.input(
+                "API passphrase",
+                password=True,
+                password_toggle_button=True,
+            ).props("outlined autocomplete=new-password").classes("w-full")
+            acknowledge_i = ui.checkbox(
+                "I understand that these credentials can be enabled for real exchange trading."
+            )
+
+            async def save_blofin_credentials() -> None:
+                if not acknowledge_i.value:
+                    ui.notify(
+                        "Confirm the credential-storage notice first.",
+                        type="warning",
+                    )
+                    return
+                save_credentials_button.disable()
+                try:
+                    summary = await asyncio.to_thread(
+                        exchange_credential_store.save_blofin,
+                        user_id=user.id,
+                        environment=environment_i.value,
+                        api_key=api_key_i.value,
+                        api_secret=api_secret_i.value,
+                        passphrase=passphrase_i.value,
+                        permissions=permissions_i.value or ["READ"],
+                    )
+                    # Clear every browser-side secret immediately after save.
+                    for component in (
+                        api_key_i,
+                        api_secret_i,
+                        passphrase_i,
+                    ):
+                        component.value = ""
+                        component.update()
+                    ui.notify(
+                        f"BloFin {summary.environment} credentials encrypted "
+                        "and saved. Verify the key, then explicitly enable real trading.",
+                        type="positive",
+                    )
+                    user_blofin_credentials_panel.refresh()
+                except Exception as exc:
+                    ui.notify(str(exc), type="negative")
+                finally:
+                    save_credentials_button.enable()
+
+            save_credentials_button = ui.button(
+                "Encrypt and save credentials",
+                on_click=save_blofin_credentials,
+                icon="enhanced_encryption",
+            ).props("unelevated")
+
+    # Reload the MariaDB row on each page build so this user's last selected
+    # Paper/BloFin mode survives logout, restart, and another browser session.
+    saved = settings_store.refresh()
     state = {
         **saved,
         "calculation_preview": None,
         "symbol_syncing": False,
     }
+    blofin_account_state: dict[str, object | None] = {
+        "snapshot": None,
+        "error": None,
+        "positions": [],
+        "orders": [],
+        "tpsl_orders": [],
+        "history": [],
+        "equity_samples": [],
+        "last_history_fetch_ms": 0,
+    }
+    paper_only_components: list[object] = []
+    mode_ui_hooks: dict[str, object] = {}
     symbol_inputs = []
     watchlist_live_state: dict[str, object] = {
         "rows": {},
@@ -2461,6 +4464,192 @@ def index() -> None:
         "error": None,
     }
     watchlist_refresh_lock = asyncio.Lock()
+
+    def blofin_client(environment: str = "live") -> BloFinPrivateClient:
+        credentials = exchange_credential_store.get_credentials(
+            user_id=user.id,
+            exchange="blofin",
+            environment=environment,
+        )
+        if credentials is None:
+            raise RuntimeError(
+                f"No BloFin {environment} credentials are saved."
+            )
+        return BloFinPrivateClient(
+            api_key=credentials.api_key,
+            api_secret=credentials.api_secret,
+            passphrase=credentials.passphrase,
+            environment=credentials.environment,
+        )
+
+    def verify_blofin_connection(
+        environment: str = "live",
+    ) -> tuple[object, BloFinAccountSnapshot]:
+        client = blofin_client(environment)
+        key_info = client.api_key_info()
+        snapshot = client.futures_account_snapshot()
+        permissions = (
+            ("READ",)
+            if key_info.read_only
+            else ("READ", "TRADE")
+        )
+        exchange_credential_store.mark_verified(
+            user_id=user.id,
+            exchange="blofin",
+            environment=environment,
+            permissions=permissions,
+        )
+        return key_info, snapshot
+
+    async def refresh_blofin_account(
+        environment: str = "live",
+    ) -> BloFinAccountSnapshot:
+        try:
+            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            refresh_history = bool(
+                not blofin_account_state.get("history")
+                or now_ms
+                - int(
+                    blofin_account_state.get("last_history_fetch_ms") or 0
+                )
+                >= 60_000
+            )
+
+            def fetch_exchange_state():
+                client = blofin_client(environment)
+                snapshot_value = client.futures_account_snapshot()
+                positions_value = client.positions()
+                orders_value = client.active_orders()
+                tpsl_orders_value = client.active_tpsl_orders()
+                history_updated_since_ms = _account_history_begin_ms(
+                    state.get("account_history_from")
+                )
+                history_value = (
+                    client.position_history(
+                        updated_since=history_updated_since_ms,
+                        all_pages=True,
+                    )
+                    if refresh_history
+                    else None
+                )
+                return (
+                    snapshot_value,
+                    positions_value,
+                    orders_value,
+                    tpsl_orders_value,
+                    history_value,
+                )
+
+            (
+                snapshot,
+                positions,
+                orders,
+                tpsl_orders,
+                history,
+            ) = await asyncio.to_thread(
+                fetch_exchange_state
+            )
+            blofin_account_state["snapshot"] = snapshot
+            blofin_account_state["positions"] = positions
+            blofin_account_state["orders"] = orders
+            blofin_account_state["tpsl_orders"] = tpsl_orders
+            if history is not None:
+                blofin_account_state["history"] = history
+                blofin_account_state["last_history_fetch_ms"] = now_ms
+            samples = list(
+                blofin_account_state.get("equity_samples") or []
+            )
+            samples.append(
+                {
+                    "timestamp": snapshot.fetched_at,
+                    "portfolio_value": snapshot.total_equity,
+                }
+            )
+            blofin_account_state["equity_samples"] = samples[-720:]
+            blofin_account_state["error"] = None
+            return snapshot
+        except Exception as exc:
+            blofin_account_state["snapshot"] = None
+            blofin_account_state["error"] = str(exc)
+            raise
+
+    def selected_portfolio_figure() -> go.Figure:
+        from_date = state.get("account_history_from")
+        chart_mode = _portfolio_chart_mode(
+            state.get("portfolio_chart_mode")
+        )
+        if state.get("execution_mode") == "blofin_live":
+            return blofin_equity_figure(
+                list(blofin_account_state.get("history") or []),
+                list(
+                    blofin_account_state.get("equity_samples") or []
+                ),
+                blofin_account_state.get("snapshot"),
+                from_date=(
+                    str(from_date)
+                    if from_date
+                    else None
+                ),
+                chart_mode=chart_mode,
+            )
+        return portfolio_yield_figure(
+            db,
+            ledger_live_state,
+            from_date=(
+                str(from_date)
+                if from_date
+                else None
+            ),
+            chart_mode=chart_mode,
+        )
+
+    blofin_close_state: dict[str, object] = {}
+    with ui.dialog() as blofin_close_dialog:
+        with ui.card().classes("w-full max-w-lg p-5"):
+            ui.label("Close REAL BloFin position?").classes("text-xl font-bold text-red-400")
+            blofin_close_text = ui.label("").classes("text-sm text-gray-300")
+            ui.label("This submits a real reduce-only MARKET order.").classes("text-sm font-bold text-red-300")
+            async def confirm_blofin_close() -> None:
+                row=dict(blofin_close_state.get("row") or {})
+                try:
+                    await asyncio.to_thread(exchange_execution_service.close_position, user_id=user.id,
+                        inst_id=str(row["instrument"]), margin_mode=str(row.get("margin_mode") or "cross"),
+                        position_side=str(row.get("position_side") or "net"), trade_side=str(row.get("trade_side") or "long"),
+                        contracts=str(row.get("size") or "0"))
+                    blofin_close_dialog.close(); await refresh_blofin_account("live")
+                    user_trades_table.refresh(); user_open_trades_table.refresh(); user_metrics.refresh()
+                    ui.notify("BloFin close order submitted.", type="positive")
+                except Exception as exc: ui.notify(str(exc), type="negative")
+            with ui.row().classes("w-full justify-end gap-3"):
+                ui.button("Do not close",on_click=blofin_close_dialog.close).props("outline")
+                ui.button("CLOSE REAL POSITION",on_click=confirm_blofin_close,icon="warning").props("unelevated color=negative")
+    async def request_blofin_close(row: dict[str, object]) -> None:
+        blofin_close_state["row"]=dict(row); blofin_close_text.set_text(
+            f"{row.get('instrument')} · {row.get('side')} · {row.get('size')} contracts")
+        blofin_close_dialog.open()
+
+    blofin_cancel_state: dict[str, object] = {}
+    with ui.dialog() as blofin_cancel_dialog:
+        with ui.card().classes("w-full max-w-lg p-5"):
+            ui.label("Cancel REAL BloFin order?").classes("text-xl font-bold text-yellow-300")
+            blofin_cancel_text=ui.label("").classes("text-sm text-gray-300")
+            async def confirm_blofin_cancel() -> None:
+                row=dict(blofin_cancel_state.get("row") or {})
+                try:
+                    await asyncio.to_thread(exchange_execution_service.cancel_order,user_id=user.id,
+                        order_id=str(row["order_id"]),inst_id=str(row.get("instrument") or "") or None)
+                    blofin_cancel_dialog.close(); await refresh_blofin_account("live")
+                    user_trades_table.refresh(); user_metrics.refresh(); ui.notify("BloFin order cancelled.",type="positive")
+                except Exception as exc: ui.notify(str(exc),type="negative")
+            with ui.row().classes("w-full justify-end gap-3"):
+                ui.button("Keep order",on_click=blofin_cancel_dialog.close).props("outline")
+                ui.button("CANCEL REAL ORDER",on_click=confirm_blofin_cancel,icon="cancel").props("unelevated color=warning")
+    async def request_blofin_cancel(row: dict[str, object]) -> None:
+        blofin_cancel_state["row"]=dict(row); blofin_cancel_text.set_text(
+            f"{row.get('instrument')} · {row.get('type')} · {row.get('size')} contracts @ {row.get('price')}")
+        blofin_cancel_dialog.open()
+    blofin_action_hooks["request_close_position"]=request_blofin_close
+    blofin_action_hooks["request_cancel_order"]=request_blofin_cancel
 
     def persist(**changes) -> None:
         """Persist stable UI preferences and the current trade-form draft."""
@@ -2472,7 +4661,38 @@ def index() -> None:
                 if key in state
             }
         )
-    with ui.row().classes("w-full items-center justify-between gap-3"):
+
+    def live_blofin_trading_enabled() -> bool:
+        return bool(BLOFIN_LIVE_TRADING_SERVER_ENABLED and any(
+            item.exchange == "blofin" and item.environment == "live"
+            and item.last_verified_at and item.trading_enabled
+            and "TRADE" in item.permissions
+            for item in exchange_credential_store.list_for_user(user.id)
+        ))
+
+    def has_verified_live_blofin_connection() -> bool:
+        return bool(
+            BLOFIN_PRIVATE_ACCOUNT_READ_IMPLEMENTED
+            and any(
+                item.exchange == "blofin"
+                and item.environment == "live"
+                and item.last_verified_at
+                for item in exchange_credential_store.list_for_user(user.id)
+            )
+        )
+
+    blofin_account_ready = has_verified_live_blofin_connection()
+    initial_execution_mode = state.get("execution_mode", "paper")
+    if (
+        initial_execution_mode == "blofin_live"
+        and not blofin_account_ready
+    ):
+        initial_execution_mode = "paper"
+        persist(execution_mode="paper")
+
+    with ui.row().classes(
+        "w-full items-center justify-between gap-3 flex-wrap"
+    ):
         with ui.row().classes("items-center gap-3"):
             render_acidbyte_brand_mark()
             with ui.column().classes("gap-0"):
@@ -2480,9 +4700,16 @@ def index() -> None:
                     "text-2xl font-bold text-green-400"
                 )
                 ui.label(
-                    "Worst-case risk sizing · automatic 1m candle exits"
+                    "Risk sizing · Paper simulation / BloFin LIVE execution"
                 ).classes("text-gray-400")
-        with ui.row().classes("items-center gap-2"):
+        with ui.row().classes("items-center gap-2 flex-wrap"):
+            execution_mode_i = ui.toggle(
+                {
+                    "paper": "Paper mode",
+                    "blofin_live": "BloFin real API",
+                },
+                value=initial_execution_mode,
+            ).props("dense").classes("min-w-56")
             ui.label(user.email).classes("text-sm text-gray-300")
 
             def reset_saved_preferences() -> None:
@@ -2506,11 +4733,164 @@ def index() -> None:
                 on_click=logout,
                 icon="logout",
             ).props("outline dense")
+
+    execution_mode_status = ui.label(
+        (
+            "BloFin account verified · select BloFin to retrieve its current "
+            "balance and use it as portfolio value and sizing capital. Real "
+            "order submission remains locked."
+            if blofin_account_ready
+            else "Paper mode active · save a LIVE BloFin key in Account and "
+            "press Test connection before selecting BloFin."
+        )
+    ).classes(
+        "w-full text-right text-xs text-green-300"
+        if blofin_account_ready
+        else "w-full text-right text-xs text-yellow-300"
+    )
+
+    async def execution_mode_changed(_event) -> None:
+        requested = str(execution_mode_i.value or "paper")
+        if (
+            requested == "blofin_live"
+            and not has_verified_live_blofin_connection()
+        ):
+            execution_mode_i.value = "paper"
+            execution_mode_i.update()
+            persist(execution_mode="paper")
+            execution_mode_status.set_text(
+                "BloFin is not verified. Open Account, save a LIVE key, and "
+                "press Test connection first."
+            )
+            ui.notify(
+                "A verified BloFin LIVE connection is required; Paper mode "
+                "remains selected.",
+                type="warning",
+            )
+            return
+        if requested == "blofin_live":
+            try:
+                await refresh_blofin_account("live")
+            except Exception as exc:
+                execution_mode_i.value = "paper"
+                execution_mode_i.update()
+                persist(execution_mode="paper")
+                execution_mode_status.set_text(
+                    "BloFin balance refresh failed; Paper mode remains "
+                    "selected."
+                )
+                ui.notify(str(exc), type="negative")
+                user_metrics.refresh()
+                user_live_portfolio_metrics.refresh()
+                return
+        persist(execution_mode=requested)
+        state["calculation_preview"] = None
+        execution_mode_status.set_text(
+            (
+                "BloFin portfolio value is active and refreshed from the "
+                "exchange · calculator sizing uses available equity · real "
+                "order submission remains locked."
+                if requested == "blofin_live"
+                else "Paper mode active · displayed funds and calculator "
+                "sizing use the virtual ledger."
+            )
+        )
+        user_metrics.refresh()
+        user_live_portfolio_metrics.refresh()
+        calculator_funding_source.refresh()
+        user_trades_table.refresh()
+        user_open_trades_table.refresh()
+        user_account_summary_cards.refresh()
+        user_capital_ledger.refresh()
+        for component in paper_only_components:
+            component.set_visibility(requested == "paper")
+        reset_calculator_preview = mode_ui_hooks.get(
+            "reset_calculator_preview"
+        )
+        if callable(reset_calculator_preview):
+            reset_calculator_preview()
+        try:
+            # Never leave paper-derived watchlist position values visible
+            # while changing the authoritative account source.
+            watchlist_live_state["rows"] = {}
+            watchlist_panel.refresh()
+            await refresh_watchlist()
+            trade_select.value = None
+            trade_select.options = (
+                {}
+                if requested == "blofin_live"
+                else {
+                    item["id"]: (
+                        f"{item['symbol']} · {item['side']} · "
+                        f"{item['id'][:8]}"
+                    )
+                    for item in db.list_trades()
+                    if item.get("status") in {"pending", "open"}
+                }
+            )
+            trade_select.update()
+            portfolio_plot.figure = selected_portfolio_figure()
+            portfolio_plot.update()
+            portfolio_status.set_text(
+                (
+                    "BloFin-only equity view · exchange balance, positions, "
+                    "orders, and PnL are authoritative"
+                    if requested == "blofin_live"
+                    else "Paper portfolio view · virtual ledger, positions, "
+                    "and PnL are authoritative"
+                )
+            )
+            await refresh_chart(notify_on_error=False)
+        except (NameError, UnboundLocalError):
+            pass
+
+    execution_mode_i.on_value_change(execution_mode_changed)
+
+    async def initial_blofin_balance_refresh() -> None:
+        try:
+            await refresh_blofin_account("live")
+        except Exception:
+            pass
+        user_metrics.refresh()
+        user_live_portfolio_metrics.refresh()
+        calculator_funding_source.refresh()
+        user_trades_table.refresh()
+        user_open_trades_table.refresh()
+        user_account_summary_cards.refresh()
+        user_capital_ledger.refresh()
+        try:
+            watchlist_live_state["rows"] = {}
+            watchlist_panel.refresh()
+            await refresh_watchlist()
+            portfolio_plot.figure = selected_portfolio_figure()
+            portfolio_plot.update()
+            await refresh_chart(notify_on_error=False)
+        except (NameError, UnboundLocalError):
+            pass
+
+    if initial_execution_mode == "blofin_live":
+        page_timer(
+            0.2,
+            initial_blofin_balance_refresh,
+            once=True,
+        )
     user_metrics()
 
     async def choose_watchlist_symbol(ticker: str) -> None:
         await set_shared_symbol(ticker)
         watchlist_panel.refresh()
+
+    def canonical_watchlist_symbol(value: object) -> str:
+        """Normalize BloFin instrument IDs such as SOL-USDT for matching."""
+        normalized = str(value or "").strip().upper()
+        for suffix in ("-SWAP", "_SWAP"):
+            if normalized.endswith(suffix):
+                normalized = normalized[: -len(suffix)]
+        return "".join(
+            character
+            for character in normalized
+            if character.isalnum()
+        )
 
     def save_watchlist(items: list[str]) -> None:
         persist(watchlist=items)
@@ -2658,6 +5038,7 @@ def index() -> None:
         def watchlist_panel() -> None:
             tickers = list(state.get("watchlist", []))
             rows = dict(watchlist_live_state.get("rows", {}))
+            blofin_mode = state.get("execution_mode") == "blofin_live"
 
             if not tickers:
                 ui.label(
@@ -2766,7 +5147,11 @@ def index() -> None:
                                 ).classes("text-xs")
 
                             with ui.column().classes("gap-0 items-end"):
-                                ui.label("OPEN TRADES").classes(
+                                ui.label(
+                                    "OPEN POSITIONS"
+                                    if blofin_mode
+                                    else "OPEN TRADES"
+                                ).classes(
                                     "caption"
                                 )
                                 ui.label(
@@ -2782,7 +5167,12 @@ def index() -> None:
                             else "text-red-400"
                         )
                         ui.label(
-                            f"Unrealized {unrealized:+,.2f} USDT"
+                            (
+                                "BloFin unrealized "
+                                if blofin_mode
+                                else "Paper unrealized "
+                            )
+                            + f"{unrealized:+,.2f} USDT"
                         ).classes(f"text-xs {pnl_class}")
 
         watchlist_panel()
@@ -2808,13 +5198,32 @@ def index() -> None:
                     market.ticker_24h_many,
                     tickers,
                 )
-                open_trades = db.list_trades("open")
+                blofin_mode = (
+                    state.get("execution_mode") == "blofin_live"
+                )
+                positions_by_symbol: dict[str, list[dict]] = {}
                 trades_by_symbol: dict[str, list[dict]] = {}
-                for trade_item in open_trades:
-                    trades_by_symbol.setdefault(
-                        trade_item["symbol"],
-                        [],
-                    ).append(trade_item)
+                if blofin_mode:
+                    for position in list(
+                        blofin_account_state.get("positions") or []
+                    ):
+                        if _blofin_decimal(position.get("positions")) == 0:
+                            continue
+                        position_symbol = canonical_watchlist_symbol(
+                            position.get("instId")
+                        )
+                        positions_by_symbol.setdefault(
+                            position_symbol,
+                            [],
+                        ).append(position)
+                else:
+                    for trade_item in db.list_trades("open"):
+                        trades_by_symbol.setdefault(
+                            canonical_watchlist_symbol(
+                                trade_item["symbol"]
+                            ),
+                            [],
+                        ).append(trade_item)
 
                 rows: dict[str, dict] = {}
                 missing: list[str] = []
@@ -2828,26 +5237,44 @@ def index() -> None:
                         }
                         continue
 
+                    ticker_key = canonical_watchlist_symbol(ticker)
                     unrealized = Decimal("0")
-                    matching_trades = trades_by_symbol.get(
-                        ticker,
-                        [],
-                    )
-                    for trade_item in matching_trades:
-                        entry = Decimal(
-                            str(trade_item["entry_price"])
+                    if blofin_mode:
+                        matching_positions = positions_by_symbol.get(
+                            ticker_key,
+                            [],
                         )
-                        quantity = Decimal(
-                            str(trade_item["quantity"])
+                        unrealized = sum(
+                            (
+                                _blofin_decimal(
+                                    position.get("unrealizedPnl")
+                                )
+                                for position in matching_positions
+                            ),
+                            Decimal("0"),
                         )
-                        if trade_item["side"] == "long":
-                            unrealized += (
-                                quote.last_price - entry
-                            ) * quantity
-                        else:
-                            unrealized += (
-                                entry - quote.last_price
-                            ) * quantity
+                        open_item_count = len(matching_positions)
+                    else:
+                        matching_trades = trades_by_symbol.get(
+                            ticker_key,
+                            [],
+                        )
+                        for trade_item in matching_trades:
+                            entry = Decimal(
+                                str(trade_item["entry_price"])
+                            )
+                            quantity = Decimal(
+                                str(trade_item["quantity"])
+                            )
+                            if trade_item["side"] == "long":
+                                unrealized += (
+                                    quote.last_price - entry
+                                ) * quantity
+                            else:
+                                unrealized += (
+                                    entry - quote.last_price
+                                ) * quantity
+                        open_item_count = len(matching_trades)
 
                     rows[ticker] = {
                         "ticker": ticker,
@@ -2856,8 +5283,11 @@ def index() -> None:
                         "high": quote.high_price,
                         "low": quote.low_price,
                         "quote_volume": quote.quote_volume,
-                        "open_trade_count": len(matching_trades),
+                        "open_trade_count": open_item_count,
                         "unrealized_pnl": unrealized,
+                        "position_source": (
+                            "blofin" if blofin_mode else "paper"
+                        ),
                         "error": None,
                     }
 
@@ -2875,7 +5305,13 @@ def index() -> None:
                 else:
                     watchlist_status.set_text(
                         f"Updated {updated} · "
-                        f"{len(tickers)} symbols · 10-second refresh"
+                        f"{len(tickers)} symbols · "
+                        + (
+                            "BloFin positions/PnL · "
+                            if blofin_mode
+                            else "paper positions/PnL · "
+                        )
+                        + "10-second refresh"
                     )
             except Exception as exc:
                 watchlist_live_state["error"] = str(exc)
@@ -2957,13 +5393,18 @@ def index() -> None:
                     "Liquidity profile",
                     value=state["show_liquidity"],
                 )
-                open_trade_options = {
-                    t["id"]: (
-                        f"{t['symbol']} · {t['side']} · "
-                        f"{t['id'][:8]}"
-                    )
-                    for t in db.list_trades("open")
-                }
+                open_trade_options = (
+                    {}
+                    if state.get("execution_mode") == "blofin_live"
+                    else {
+                        t["id"]: (
+                            f"{t['symbol']} · {t['side']} · "
+                            f"{t['id'][:8]}"
+                        )
+                        for t in db.list_trades()
+                        if t.get("status") in {"pending", "open"}
+                    }
+                )
                 restored_highlight = state.get(
                     "highlight_trade_id"
                 )
@@ -2974,7 +5415,7 @@ def index() -> None:
                 trade_select = ui.select(
                     open_trade_options,
                     value=restored_highlight,
-                    label="Highlight open trade",
+                    label="Highlight trade / order",
                     clearable=True,
                 ).props("outlined dense")
                 price_label = ui.label("Price: —").classes("metric")
@@ -2982,7 +5423,29 @@ def index() -> None:
                 chart_figure(
                     state["symbol"],
                     state["interval"],
-                    trades_snapshot=db.list_trades(),
+                    trades_snapshot=(
+                        []
+                        if state.get("execution_mode") == "blofin_live"
+                        else db.list_trades()
+                    ),
+                    price_alerts_snapshot=price_alert_store.list_user(
+                        user.id,
+                        limit=200,
+                    ),
+                    blofin_positions_snapshot=(
+                        list(
+                            blofin_account_state.get("positions") or []
+                        )
+                        if state.get("execution_mode") == "blofin_live"
+                        else []
+                    ),
+                    blofin_tpsl_snapshot=(
+                        list(
+                            blofin_account_state.get("tpsl_orders") or []
+                        )
+                        if state.get("execution_mode") == "blofin_live"
+                        else []
+                    ),
                     liquidity_mode=state["liquidity_mode"],
                     liquidity_bins=state["liquidity_bins"],
                     show_liquidity=state["show_liquidity"],
@@ -2997,8 +5460,18 @@ def index() -> None:
                 "confined to the right profile panel while retaining the exact "
                 "same vertical price scale as the candles."
             ).classes("text-xs text-gray-400")
+            user_price_alerts_panel()
+            ui.separator().classes("my-3")
+            ui.label("OPEN TRADES").classes(
+                "text-lg font-bold text-green-400"
+            )
+            ui.label(
+                "Uses the selected platform only. BloFin Mode retrieves open "
+                "exchange positions; Paper Mode shows virtual positions."
+            ).classes("text-xs text-gray-400")
+            user_open_trades_table()
             refresh_status = ui.label(
-                "Auto refresh: every 10 seconds · exits use completed 1m candles"
+                "Auto refresh: every 10 seconds · limit fills and exits use 1m candles"
             ).classes("text-xs text-gray-400")
             settings_status = ui.label(
                 "Chart preferences loaded from ui_settings.json"
@@ -3051,13 +5524,36 @@ def index() -> None:
                     selected = (
                         db.get_trade(trade_select.value)
                         if trade_select.value
+                        and state.get("execution_mode") != "blofin_live"
                         else None
                     )
                     preview = None if selected else state.get("calculation_preview")
                     if preview and preview.get("symbol") != state["symbol"]:
                         preview = None
 
-                    trade_snapshot = db.list_trades()
+                    trade_snapshot = (
+                        []
+                        if state.get("execution_mode") == "blofin_live"
+                        else db.list_trades()
+                    )
+                    alert_snapshot = price_alert_store.list_user(
+                        user.id,
+                        limit=200,
+                    )
+                    blofin_position_snapshot = (
+                        list(
+                            blofin_account_state.get("positions") or []
+                        )
+                        if state.get("execution_mode") == "blofin_live"
+                        else []
+                    )
+                    blofin_tpsl_snapshot = (
+                        list(
+                            blofin_account_state.get("tpsl_orders") or []
+                        )
+                        if state.get("execution_mode") == "blofin_live"
+                        else []
+                    )
 
                     # Binance requests are synchronous, so run them outside
                     # NiceGUI's event loop to keep the page responsive.
@@ -3069,6 +5565,9 @@ def index() -> None:
                             selected,
                             preview,
                             trade_snapshot,
+                            alert_snapshot,
+                            blofin_position_snapshot,
+                            blofin_tpsl_snapshot,
                             state["liquidity_mode"],
                             state["liquidity_bins"],
                             state["show_liquidity"],
@@ -3084,6 +5583,8 @@ def index() -> None:
                     refresh_status.set_text(f"Market refresh error: {exc}")
                     if notify_on_error:
                         ui.notify(str(exc), type="negative")
+
+            price_alert_ui_hooks["refresh_chart"] = refresh_chart
 
             async def chart_preference_changed(
                 _event=None,
@@ -3122,7 +5623,7 @@ def index() -> None:
 
             # Save the restored values once after the controls exist. This
             # normalizes settings files created by earlier dashboard versions.
-            ui.timer(
+            page_timer(
                 0.5,
                 persist_chart_preferences,
                 once=True,
@@ -3133,6 +5634,22 @@ def index() -> None:
 
             async def refresh_live_portfolio() -> None:
                 async with portfolio_refresh_lock:
+                    if state.get("execution_mode") == "blofin_live":
+                        user_metrics.refresh()
+                        user_live_portfolio_metrics.refresh()
+                        user_trades_table.refresh()
+                        user_open_trades_table.refresh()
+                        user_account_summary_cards.refresh()
+                        user_capital_ledger.refresh()
+                        portfolio_plot.figure = selected_portfolio_figure()
+                        portfolio_plot.update()
+                        portfolio_status.set_text(
+                            "BloFin-only historical + live equity · "
+                            "history uses exchange position PnL/fees from the "
+                            "saved From date · live total equity refreshes "
+                            "every 10 seconds · no Paper data"
+                        )
+                        return
                     open_trades = db.list_trades("open")
                     symbols = sorted(
                         {trade["symbol"] for trade in open_trades}
@@ -3160,8 +5677,12 @@ def index() -> None:
                     now = datetime.now().astimezone().isoformat(
                         timespec="seconds"
                     )
-                    snapshots = list(
-                        ledger_live_state.get("snapshots", [])
+                    # Historical samples belong to the process-wide monitor,
+                    # not to a connected browser. Reload the authoritative
+                    # curve and add only one temporary live point for the
+                    # smooth ten-second dashboard display.
+                    snapshots = await asyncio.to_thread(
+                        workspace.portfolio.list_for_chart
                     )
                     live_snapshot = {
                         "timestamp": now,
@@ -3172,31 +5693,54 @@ def index() -> None:
                             "realized_capital"
                         ],
                     }
-                    snapshots.append(live_snapshot)
-                    # Keep responsive 10-second session data while the
-                    # persistent store records one point per minute.
-                    ledger_live_state["snapshots"] = snapshots[-10_080:]
-                    workspace.portfolio.append(
-                        summary,
-                        timestamp=now,
+                    ledger_live_state["snapshots"] = (
+                        snapshots + [live_snapshot]
                     )
 
                     user_metrics.refresh()
                     user_live_portfolio_metrics.refresh()
                     user_trades_table.refresh()
-                    portfolio_plot.figure = portfolio_yield_figure(db, ledger_live_state)
+                    user_open_trades_table.refresh()
+                    portfolio_plot.figure = selected_portfolio_figure()
                     portfolio_plot.update()
 
                     missing = summary["missing_symbols"]
-                    if missing:
+                    portfolio_error = monitor_state.get(
+                        "last_portfolio_error"
+                    )
+                    remaining = int(
+                        monitor_state.get(
+                            "portfolio_points_remaining",
+                            0,
+                        )
+                        or 0
+                    )
+                    if state.get("execution_mode") == "blofin_live":
+                        portfolio_status.set_text(
+                            "BloFin-only historical + live equity · no Paper "
+                            "ledger or Paper snapshots are shown."
+                        )
+                    elif portfolio_error:
+                        portfolio_status.set_text(
+                            "Portfolio history error: "
+                            + str(portfolio_error)
+                        )
+                    elif missing:
                         portfolio_status.set_text(
                             "Live graph is using cached/partial marks; missing: "
                             + ", ".join(missing)
                         )
+                    elif remaining:
+                        portfolio_status.set_text(
+                            f"Reconstructing offline portfolio history · "
+                            f"{remaining:,} minute points remaining"
+                        )
                     else:
                         portfolio_status.set_text(
                             f"Updated {datetime.now().strftime('%H:%M:%S')} · "
-                            "10-second live updates · 1-minute samples persist per user"
+                            "Paper-only history from the saved From date · "
+                            "10-second live updates · 1-minute background "
+                            "portfolio history · no BloFin data"
                         )
 
             async def refresh_all() -> None:
@@ -3207,25 +5751,45 @@ def index() -> None:
                 if callable(refresh_repository):
                     await asyncio.to_thread(refresh_repository)
 
+                if state.get("execution_mode") == "blofin_live":
+                    try:
+                        await refresh_blofin_account("live")
+                    except Exception:
+                        # The metric card displays the redacted connection
+                        # error. Never fall back to paper funds silently.
+                        pass
+
                 user_metrics.refresh()
+                user_account_summary_cards.refresh()
+                user_capital_ledger.refresh()
                 await refresh_watchlist()
                 await refresh_live_portfolio()
 
-                open_options = {
-                    t["id"]: f"{t['symbol']} · {t['side']} · {t['id'][:8]}"
-                    for t in db.list_trades("open")
-                }
+                open_options = (
+                    {}
+                    if state.get("execution_mode") == "blofin_live"
+                    else {
+                        t["id"]: (
+                            f"{t['symbol']} · {t['side']} · {t['id'][:8]}"
+                        )
+                        for t in db.list_trades()
+                        if t.get("status") in {"pending", "open"}
+                    }
+                )
                 if trade_select.value not in open_options:
                     trade_select.value = None
                     persist(highlight_trade_id=None)
                 trade_select.options = open_options
                 trade_select.update()
 
-                refresh_editor_options = ledger_editor_hooks.get(
-                    "refresh_options"
-                )
-                if callable(refresh_editor_options):
-                    refresh_editor_options()
+                for hook_name in (
+                    "refresh_options",
+                    "refresh_trade_delete_options",
+                    "refresh_capital_delete_options",
+                ):
+                    refresh_hook = ledger_editor_hooks.get(hook_name)
+                    if callable(refresh_hook):
+                        refresh_hook()
 
                 await refresh_chart(notify_on_error=False)
 
@@ -3243,16 +5807,51 @@ def index() -> None:
                     )
 
             # Live dashboard data refreshes automatically.
-            ui.timer(10.0, refresh_all)
+            page_timer(10.0, refresh_all)
 
         with ui.tab_panel(trade_tab):
             with ui.card().classes("w-full max-w-3xl p-6"):
+                calculator_funding_source()
                 symbol_i = ui.input(
                     "Ticker",
                     value=state["symbol"],
                 ).props("outlined")
                 symbol_inputs.append(symbol_i)
                 side_i = ui.toggle(["long", "short"], value=state["trade_side"])
+                order_type_i = ui.select(
+                    {
+                        "market": "Market",
+                        "limit": "Limit",
+                        "post_only": "Post-only",
+                        "ioc": "IOC",
+                        "fok": "FOK",
+                    },
+                    value=state.get("order_type", "market"),
+                    label="Order type",
+                ).props("outlined").classes("w-full")
+                ui.label(
+                    "Market fills now; Limit rests until touched; Post-only "
+                    "rejects if it would take liquidity; IOC/FOK fill now or "
+                    "cancel. Virtual execution currently treats IOC/FOK as "
+                    "all-or-nothing because order-book partial fills are not "
+                    "simulated yet."
+                ).classes("text-xs text-gray-400")
+                with ui.row().classes("w-full gap-3 items-end"):
+                    margin_mode_i = ui.toggle(
+                        {"cross": "Cross", "isolated": "Isolated"},
+                        value=state.get("margin_mode", "cross"),
+                    ).classes("grow")
+                    position_mode_i = ui.toggle(
+                        {
+                            "net_mode": "One-way",
+                            "long_short_mode": "Hedge",
+                        },
+                        value=state.get("position_mode", "net_mode"),
+                    ).classes("grow")
+                    reduce_only_i = ui.switch(
+                        "Reduce only",
+                        value=state.get("reduce_only", False),
+                    )
                 with ui.row().classes("w-full items-end"):
                     entry_i = ui.number(
                         "Entry price",
@@ -3271,16 +5870,26 @@ def index() -> None:
                         format="%.16f",
                     ).classes("grow")
 
+                with ui.row().classes("w-full gap-3 items-end"):
+                    sl_trigger_type_i = ui.select(
+                        {"last": "Last price", "mark": "Mark price", "index": "Index price"},
+                        value=state.get("sl_trigger_price_type", "last"),
+                        label="Stop-loss trigger source",
+                    ).props("outlined dense").classes("grow")
+                    tp_trigger_type_i = ui.select(
+                        {"last": "Last price", "mark": "Mark price", "index": "Index price"},
+                        value=state.get("tp_trigger_price_type", "last"),
+                        label="Take-profit trigger source",
+                    ).props("outlined dense").classes("grow")
+
                 async def fill_actual_price() -> None:
                     try:
                         selected_symbol = symbol_i.value.strip().upper()
                         if not selected_symbol:
                             raise ValueError("Enter a symbol first.")
 
-                        live_price = await asyncio.to_thread(
-                            market.last_price,
-                            selected_symbol,
-                        )
+                        price_source = blofin_execution_market if execution_mode_i.value == "blofin_live" else market
+                        live_price = await asyncio.to_thread(price_source.last_price, selected_symbol)
                         entry_i.value = input_price(live_price)
                         entry_i.update()
                         persist_trade_form()
@@ -3390,6 +5999,13 @@ def index() -> None:
                 def persist_trade_form() -> None:
                     persist(
                         trade_side=side_i.value,
+                        execution_mode=execution_mode_i.value,
+                        order_type=order_type_i.value,
+                        margin_mode=margin_mode_i.value,
+                        position_mode=position_mode_i.value,
+                        reduce_only=bool(reduce_only_i.value),
+                        tp_trigger_price_type=tp_trigger_type_i.value,
+                        sl_trigger_price_type=sl_trigger_type_i.value,
                         entry_price=entry_i.value,
                         stop_loss=stop_i.value,
                         take_profit=target_i.value,
@@ -3400,6 +6016,12 @@ def index() -> None:
 
                 for component in (
                     side_i,
+                    order_type_i,
+                    margin_mode_i,
+                    position_mode_i,
+                    reduce_only_i,
+                    tp_trigger_type_i,
+                    sl_trigger_type_i,
                     entry_i,
                     stop_i,
                     target_i,
@@ -3413,15 +6035,33 @@ def index() -> None:
                     )
 
                 result_panel = ui.column().classes("w-full")
-                with result_panel:
-                    ui.label(
-                        "Calculate to place the position, risk zone, target zone, "
-                        "and sizing details directly on the market chart."
-                    ).classes("text-sm text-gray-400")
+
+                def reset_calculator_preview() -> None:
+                    result_panel.clear()
+                    with result_panel:
+                        ui.label(
+                            "Calculate to place the position, risk zone, "
+                            "target zone, and sizing details directly on the "
+                            "market chart."
+                        ).classes("text-sm text-gray-400")
+
+                mode_ui_hooks[
+                    "reset_calculator_preview"
+                ] = reset_calculator_preview
+                reset_calculator_preview()
 
                 def show_result_cards(result: dict) -> None:
                     result_panel.clear()
                     cards = [
+                        (
+                            "Capital source",
+                            (
+                                "BloFin LIVE available equity"
+                                if result.get("capital_source")
+                                == "blofin_live"
+                                else "Paper ledger"
+                            ),
+                        ),
                         ("Quantity", result["quantity"]),
                         ("Position value", f"{money(result['notional'])} USDT"),
                         ("Maximum loss", f"{money(result['risk_amount'])} USDT"),
@@ -3516,18 +6156,44 @@ def index() -> None:
                 async def calculate() -> None:
                     try:
                         persist_trade_form()
+                        sizing_capital_override = None
+                        capital_source = "paper"
+                        if execution_mode_i.value == "blofin_live":
+                            snapshot = await refresh_blofin_account("live")
+                            if snapshot.available_equity <= 0:
+                                raise RuntimeError(
+                                    "BloFin available equity must be positive "
+                                    "before sizing a position."
+                                )
+                            sizing_capital_override = (
+                                snapshot.available_equity
+                            )
+                            capital_source = "blofin_live"
+                        effective_entry = entry_i.value
+                        price_source = blofin_execution_market if execution_mode_i.value == "blofin_live" else getattr(market, "source", market)
+                        current_market_price = await asyncio.to_thread(
+                            price_source.last_price, symbol_i.value.strip().upper()
+                        )
+                        if order_type_i.value == "market":
+                            effective_entry = current_market_price
+                            entry_i.value = input_price(effective_entry)
+                            entry_i.update()
+                            persist_trade_form()
                         result = db.calculate_position(
-                            entry_price=entry_i.value,
+                            entry_price=effective_entry,
                             stop_loss=stop_i.value,
                             max_loss_pct=risk_i.value,
                             side=side_i.value,
                             quantity_step=step_i.value or None,
                             leverage=leverage_i.value,
                             take_profit=target_i.value or None,
+                            sizing_capital_override=sizing_capital_override,
+                            capital_source=capital_source,
                         )
                         preview_data = {
                             **result,
                             "symbol": symbol_i.value.strip().upper(),
+                            "order_type": order_type_i.value,
                         }
                         state["calculation_preview"] = preview_data
 
@@ -3556,47 +6222,75 @@ def index() -> None:
                     except Exception as exc:
                         ui.notify(str(exc), type="negative")
 
+                live_order_state: dict[str, object] = {}
+                with ui.dialog() as live_order_dialog:
+                    with ui.card().classes("w-full max-w-xl p-5"):
+                        ui.label("Submit REAL BloFin order?").classes("text-xl font-bold text-red-400")
+                        live_order_text=ui.label("").classes("text-sm text-gray-300 whitespace-pre-line")
+                        ui.label("This order uses real funds and can create real losses.").classes("text-sm font-bold text-red-300")
+                        async def confirm_live_order() -> None:
+                            preview=live_order_state.get("preview")
+                            if preview is None: live_order_dialog.close(); return
+                            submit_live_button.disable()
+                            try:
+                                response=await asyncio.to_thread(exchange_execution_service.submit_order,user_id=user.id,preview=preview,
+                                    tp_trigger_price_type=str(tp_trigger_type_i.value or "last"),sl_trigger_price_type=str(sl_trigger_type_i.value or "last"))
+                                live_order_dialog.close(); state["calculation_preview"]=None
+                                await refresh_blofin_account("live"); user_metrics.refresh(); user_live_portfolio_metrics.refresh()
+                                user_trades_table.refresh(); user_open_trades_table.refresh(); await refresh_chart(notify_on_error=False)
+                                select_tab("Market chart")
+                                ui.notify(f"REAL BloFin order submitted · orderId {response.get('orderId')}",type="positive")
+                            except Exception as exc: ui.notify(str(exc),type="negative")
+                            finally: submit_live_button.enable()
+                        with ui.row().classes("w-full justify-end gap-3"):
+                            ui.button("Do not send",on_click=live_order_dialog.close).props("outline")
+                            submit_live_button=ui.button("SEND REAL ORDER",on_click=confirm_live_order,icon="warning").props("unelevated color=negative")
+
                 async def save_trade() -> None:
                     try:
                         persist_trade_form()
-                        trade = db.open_trade(
-                            symbol=symbol_i.value,
-                            side=side_i.value,
-                            entry_price=entry_i.value,
-                            stop_loss=stop_i.value,
-                            take_profit=target_i.value or None,
-                            max_loss_pct=risk_i.value,
-                            quantity_step=step_i.value or None,
-                            leverage=leverage_i.value,
-                        )
-                        state["calculation_preview"] = None
-                        user_metrics.refresh()
-                        await refresh_live_portfolio()
-
-                        open_options = {
-                            t["id"]: (
-                                f"{t['symbol']} · {t['side']} · {t['id'][:8]}"
-                            )
-                            for t in db.list_trades("open")
-                        }
-                        trade_select.options = open_options
-                        trade_select.value = trade["id"]
-                        trade_select.update()
-                        await set_shared_symbol(
-                            trade["symbol"],
-                            refresh=False,
-                            clear_overlay=False,
-                        )
-                        await refresh_chart()
-                        select_tab("Market chart")
-
-                        ui.notify(
-                            f"Opened {trade['symbol']} · "
-                            f"risk {trade['risk_amount']} USDT",
-                            type="positive",
-                        )
-                    except Exception as exc:
-                        ui.notify(str(exc), type="negative")
+                        if execution_mode_i.value == "blofin_live":
+                            if not live_blofin_trading_enabled():
+                                raise RuntimeError("BloFin LIVE order placement is disabled. Test the LIVE key and enable real order placement under Account.")
+                            snapshot=await refresh_blofin_account("live")
+                            if snapshot.available_equity <= 0: raise RuntimeError("BloFin available equity must be positive.")
+                            selected_symbol=symbol_i.value.strip().upper()
+                            current_market_price=await asyncio.to_thread(blofin_execution_market.last_price,selected_symbol)
+                            effective_entry=current_market_price if order_type_i.value == "market" else entry_i.value
+                            result=db.calculate_position(entry_price=effective_entry,stop_loss=stop_i.value,max_loss_pct=risk_i.value,
+                                side=side_i.value,quantity_step=step_i.value or None,leverage=leverage_i.value,take_profit=target_i.value or None,
+                                sizing_capital_override=snapshot.available_equity,capital_source="blofin_live")
+                            if not result["position_affordable"]: raise RuntimeError("Selected leverage does not provide enough margin.")
+                            preview=await asyncio.to_thread(exchange_execution_service.preview_order,symbol=selected_symbol,trade_side=str(side_i.value),
+                                position_mode=str(position_mode_i.value),margin_mode=str(margin_mode_i.value),order_type=str(order_type_i.value),
+                                reduce_only=bool(reduce_only_i.value),base_quantity=result["quantity"],
+                                price=None if order_type_i.value == "market" else effective_entry,stop_loss=stop_i.value,take_profit=target_i.value or None,
+                                leverage=leverage_i.value)
+                            live_order_state["preview"]=preview
+                            base_symbol=preview.inst_id.split("-")[0]
+                            live_order_text.set_text(f"{preview.inst_id} · {preview.trade_side.upper()} · {preview.order_type.upper()}\n"
+                                f"{preview.contracts} contracts = {preview.effective_base_quantity} {base_symbol}\n"
+                                f"Price: {'MARKET' if preview.price is None else preview.price}\n"
+                                f"SL: {preview.stop_loss or '—'} · TP: {preview.take_profit or '—'}\n"
+                                f"{preview.margin_mode.upper()} · {preview.position_side.upper()} · {preview.leverage}x\n"
+                                f"BloFin available equity: {snapshot.available_equity} USDT · "
+                                f"effective stop risk: "
+                                f"{(preview.effective_base_quantity * abs(Decimal(str(effective_entry)) - preview.stop_loss)) if preview.stop_loss is not None else Decimal('0')} USDT")
+                            live_order_dialog.open(); return
+                        effective_entry=entry_i.value
+                        source=getattr(market,"source",market); current_market_price=await asyncio.to_thread(source.last_price,symbol_i.value.strip().upper())
+                        if order_type_i.value == "market":
+                            effective_entry=current_market_price; entry_i.value=input_price(effective_entry); entry_i.update(); persist_trade_form()
+                        trade=db.open_trade(symbol=symbol_i.value,side=side_i.value,entry_price=effective_entry,stop_loss=stop_i.value,
+                            take_profit=target_i.value or None,max_loss_pct=risk_i.value,quantity_step=step_i.value or None,leverage=leverage_i.value,
+                            order_type=order_type_i.value,current_market_price=current_market_price,margin_mode=margin_mode_i.value,position_mode=position_mode_i.value,
+                            reduce_only=bool(reduce_only_i.value),tp_trigger_price_type=tp_trigger_type_i.value,sl_trigger_price_type=sl_trigger_type_i.value,execution_mode="paper")
+                        state["calculation_preview"]=None; user_metrics.refresh(); await refresh_live_portfolio()
+                        open_options={t["id"]:f"{t['symbol']} · {t['side']} · {t['id'][:8]}" for t in db.list_trades() if t.get("status") in {"pending","open"}}
+                        trade_select.options=open_options; trade_select.value=trade["id"] if trade["status"] in {"pending","open"} else None; trade_select.update()
+                        await set_shared_symbol(trade["symbol"],refresh=False,clear_overlay=False); await refresh_chart(); select_tab("Market chart")
+                        ui.notify(f"Paper {trade['symbol']} {str(trade['order_type']).upper()} recorded.",type="positive")
+                    except Exception as exc: ui.notify(str(exc),type="negative")
 
                 with ui.row():
                     ui.button(
@@ -3605,7 +6299,7 @@ def index() -> None:
                         icon="calculate",
                     ).props("outline")
                     ui.button(
-                        "Open trade",
+                        "Place order",
                         on_click=save_trade,
                         icon="add_chart",
                     ).props("unelevated")
@@ -3665,6 +6359,7 @@ def index() -> None:
                         state["symbol_syncing"] = False
 
                     watchlist_panel.refresh()
+                    user_price_alerts_panel.refresh()
 
                     if refresh:
                         await refresh_chart(notify_on_error=False)
@@ -3722,27 +6417,283 @@ def index() -> None:
                 "calculator, and ledger."
             ).classes("text-xs text-gray-400")
 
-            ui.label("LIVE PORTFOLIO YIELD").classes(
+            ui.label("PORTFOLIO PERFORMANCE").classes(
                 "text-xl font-bold text-green-400"
             )
             ui.label(
-                "Realized history plus current unrealized PnL from all open "
-                "positions. Prices and the graph refresh every 10 seconds."
+                "The selected platform is authoritative. Paper Mode uses the "
+                "virtual ledger; BloFin Mode uses only exchange equity, "
+                "positions, orders, and PnL."
             ).classes("text-sm text-gray-400")
             user_live_portfolio_metrics()
+
+            with ui.row().classes(
+                "w-full items-center justify-between gap-3 flex-wrap"
+            ):
+                ui.label("Chart display").classes(
+                    "text-xs font-bold text-gray-400"
+                )
+                portfolio_chart_mode_i = ui.toggle(
+                    {
+                        "portfolio_size": "Portfolio size",
+                        "gain_pct": "% gain since start",
+                    },
+                    value=_portfolio_chart_mode(
+                        state.get("portfolio_chart_mode")
+                    ),
+                ).props("dense")
+
             portfolio_plot = ui.plotly(
-                portfolio_yield_figure(db, ledger_live_state)
+                selected_portfolio_figure()
             ).classes("w-full")
+
+            def portfolio_chart_mode_changed(_event=None) -> None:
+                requested = _portfolio_chart_mode(
+                    portfolio_chart_mode_i.value
+                )
+                persist(portfolio_chart_mode=requested)
+                portfolio_plot.figure = selected_portfolio_figure()
+                portfolio_plot.update()
+
+            portfolio_chart_mode_i.on_value_change(
+                portfolio_chart_mode_changed
+            )
+
             portfolio_status = ui.label(
                 "Waiting for the first live portfolio update..."
             ).classes("text-xs text-gray-400")
             ui.separator().classes("my-3")
-            ui.label("TRADE ENTRIES").classes(
+            ui.label("POSITIONS / ORDERS / HISTORY").classes(
                 "text-lg font-bold text-green-400"
             )
             user_trades_table()
 
-            with ui.card().classes("w-full max-w-4xl p-5 mt-4"):
+            market_close_state: dict[str, object] = {
+                "trade_id": None,
+                "quoted_price": None,
+                "quoted_at": None,
+            }
+
+            with ui.dialog() as market_close_dialog:
+                with ui.card().classes("w-full max-w-lg p-5"):
+                    ui.label("Close virtual trade at market?").classes(
+                        "text-xl font-bold text-red-400"
+                    )
+                    market_close_summary = ui.label("").classes(
+                        "text-sm text-gray-200 whitespace-pre-line"
+                    )
+                    ui.label(
+                        "The price is refreshed again when you confirm. This "
+                        "only closes the virtual ledger position; it does not "
+                        "submit an order to an exchange. Fees are recorded as "
+                        "0 USDT."
+                    ).classes("text-xs text-gray-400")
+
+                    async def confirm_market_close() -> None:
+                        trade_id = market_close_state.get("trade_id")
+                        if not trade_id:
+                            market_close_dialog.close()
+                            return
+
+                        market_close_confirm_button.disable()
+                        try:
+                            refresh_repository = getattr(db, "refresh", None)
+                            if callable(refresh_repository):
+                                await asyncio.to_thread(refresh_repository)
+                            trade = await asyncio.to_thread(
+                                db.get_trade,
+                                str(trade_id),
+                            )
+                            if trade.get("status") != "open":
+                                raise RuntimeError(
+                                    "This trade has already been closed."
+                                )
+
+                            source = getattr(market, "source", market)
+                            exit_price = await asyncio.to_thread(
+                                source.last_price,
+                                trade["symbol"],
+                            )
+                            closed = await asyncio.to_thread(
+                                db.close_trade,
+                                str(trade_id),
+                                exit_price=str(exit_price),
+                                fees="0",
+                                close_reason="manual_market",
+                                close_source="dashboard_market_price",
+                            )
+                            market_close_state["trade_id"] = None
+                            market_close_dialog.close()
+                            await refresh_all()
+                            ui.notify(
+                                f"{closed['symbol']} closed at "
+                                f"{format_price(closed['exit_price'])} · "
+                                f"PnL {signed_money(closed['net_pnl'])} USDT",
+                                type=(
+                                    "positive"
+                                    if Decimal(closed["net_pnl"]) >= 0
+                                    else "warning"
+                                ),
+                            )
+                        except Exception as exc:
+                            ui.notify(str(exc), type="negative")
+                        finally:
+                            market_close_confirm_button.enable()
+
+                    with ui.row().classes(
+                        "w-full justify-end gap-3 mt-3"
+                    ):
+                        ui.button(
+                            "Cancel",
+                            on_click=market_close_dialog.close,
+                        ).props("outline")
+                        market_close_confirm_button = ui.button(
+                            "Confirm market close",
+                            on_click=confirm_market_close,
+                            icon="close",
+                        ).props("unelevated color=negative")
+
+            async def request_market_close(
+                row: dict[str, object],
+            ) -> None:
+                trade_id = str(row.get("trade_id") or "").strip()
+                if not trade_id:
+                    ui.notify("Could not identify this trade.", type="negative")
+                    return
+
+                try:
+                    refresh_repository = getattr(db, "refresh", None)
+                    if callable(refresh_repository):
+                        await asyncio.to_thread(refresh_repository)
+                    trade = await asyncio.to_thread(db.get_trade, trade_id)
+                    if trade.get("status") != "open":
+                        raise RuntimeError(
+                            "This trade has already been closed."
+                        )
+
+                    source = getattr(market, "source", market)
+                    quoted_price = Decimal(
+                        str(
+                            await asyncio.to_thread(
+                                source.last_price,
+                                trade["symbol"],
+                            )
+                        )
+                    )
+                    entry = Decimal(str(trade["entry_price"]))
+                    quantity = Decimal(str(trade["quantity"]))
+                    estimated_pnl = (
+                        (quoted_price - entry) * quantity
+                        if trade["side"] == "long"
+                        else (entry - quoted_price) * quantity
+                    )
+                    quoted_at = datetime.now(timezone.utc).isoformat(
+                        timespec="seconds"
+                    )
+                    market_close_state.update(
+                        {
+                            "trade_id": trade_id,
+                            "quoted_price": str(quoted_price),
+                            "quoted_at": quoted_at,
+                        }
+                    )
+                    market_close_summary.set_text(
+                        f"{trade['symbol']} · {str(trade['side']).upper()}\n"
+                        f"Quantity: {trade['quantity']}\n"
+                        f"Entry: {format_price(trade['entry_price'])}\n"
+                        f"Current quote: {format_price(quoted_price)}\n"
+                        f"Estimated PnL: {signed_money(estimated_pnl)} USDT\n"
+                        f"Quote time: {quoted_at}"
+                    )
+                    market_close_dialog.open()
+                except Exception as exc:
+                    ui.notify(str(exc), type="negative")
+
+            trade_action_hooks["request_market_close"] = (
+                request_market_close
+            )
+
+            order_cancel_state: dict[str, object] = {"trade_id": None}
+            with ui.dialog() as order_cancel_dialog:
+                with ui.card().classes("w-full max-w-lg p-5"):
+                    ui.label("Cancel pending virtual order?").classes(
+                        "text-xl font-bold text-yellow-400"
+                    )
+                    order_cancel_summary = ui.label("").classes(
+                        "text-sm text-gray-200 whitespace-pre-line"
+                    )
+                    ui.label(
+                        "The order remains in the ledger as CANCELLED and its "
+                        "reserved stop risk is released. No exchange request "
+                        "is sent."
+                    ).classes("text-xs text-gray-400")
+
+                    async def confirm_order_cancel() -> None:
+                        trade_id = order_cancel_state.get("trade_id")
+                        if not trade_id:
+                            order_cancel_dialog.close()
+                            return
+                        try:
+                            cancelled = await asyncio.to_thread(
+                                db.cancel_pending_order,
+                                str(trade_id),
+                                reason="dashboard_user_cancelled",
+                            )
+                            order_cancel_state["trade_id"] = None
+                            order_cancel_dialog.close()
+                            await refresh_all()
+                            ui.notify(
+                                f"{cancelled['symbol']} order cancelled; "
+                                "reserved risk released.",
+                                type="positive",
+                            )
+                        except Exception as exc:
+                            ui.notify(str(exc), type="negative")
+
+                    with ui.row().classes("w-full justify-end gap-3 mt-3"):
+                        ui.button(
+                            "Keep order",
+                            on_click=order_cancel_dialog.close,
+                        ).props("outline")
+                        ui.button(
+                            "Confirm cancellation",
+                            on_click=confirm_order_cancel,
+                            icon="cancel",
+                        ).props("unelevated color=warning")
+
+            async def request_order_cancel(
+                row: dict[str, object],
+            ) -> None:
+                trade_id = str(row.get("trade_id") or "").strip()
+                if not trade_id:
+                    ui.notify("Could not identify this order.", type="negative")
+                    return
+                try:
+                    trade = await asyncio.to_thread(db.get_trade, trade_id)
+                    if trade.get("status") != "pending":
+                        raise RuntimeError("This order is no longer pending.")
+                    order_cancel_state["trade_id"] = trade_id
+                    order_cancel_summary.set_text(
+                        f"{trade['symbol']} · {str(trade['side']).upper()}\n"
+                        f"{str(trade.get('order_type') or 'limit').upper()} · "
+                        f"{format_price(trade['entry_price'])}\n"
+                        f"Remaining: {trade.get('remaining_quantity') or trade['quantity']}\n"
+                        f"Reserved risk: {trade['risk_amount']} USDT"
+                    )
+                    order_cancel_dialog.open()
+                except Exception as exc:
+                    ui.notify(str(exc), type="negative")
+
+            trade_action_hooks["request_order_cancel"] = request_order_cancel
+
+            edit_trade_card = ui.card().classes(
+                "w-full max-w-4xl p-5 mt-4"
+            )
+            paper_only_components.append(edit_trade_card)
+            edit_trade_card.set_visibility(
+                state.get("execution_mode") == "paper"
+            )
+            with edit_trade_card:
                 ui.label("EDIT OPEN TRADE").classes(
                     "text-lg font-bold text-green-400"
                 )
@@ -3839,6 +6790,13 @@ def index() -> None:
                 ] = refresh_editor_options
 
                 async def save_trade_correction() -> None:
+                    if state.get("execution_mode") != "paper":
+                        ui.notify(
+                            "Virtual trade corrections are available only in "
+                            "Paper mode.",
+                            type="warning",
+                        )
+                        return
                     trade_id = edit_trade_select.value
                     if not trade_id:
                         ui.notify(
@@ -3860,6 +6818,16 @@ def index() -> None:
                                 else None
                             ),
                             edit_reason=edit_reason.value,
+                        )
+                        # Entry corrections change every historical unrealized
+                        # value. SL/TP corrections can also change the eventual
+                        # historical close, so rebuild the curve from opening.
+                        await asyncio.to_thread(
+                            workspace.portfolio.delete_from,
+                            updated["opened_at"],
+                        )
+                        ledger_live_state["snapshots"] = (
+                            workspace.portfolio.list_for_chart()
                         )
 
                         await set_shared_symbol(
@@ -3908,44 +6876,269 @@ def index() -> None:
                         icon="restart_alt",
                     ).props("outline")
 
+            delete_trade_card = ui.card().classes(
+                "w-full max-w-4xl p-5 mt-4 border border-red-900"
+            )
+            paper_only_components.append(delete_trade_card)
+            delete_trade_card.set_visibility(
+                state.get("execution_mode") == "paper"
+            )
+            with delete_trade_card:
+                ui.label("DELETE TRADE").classes(
+                    "text-lg font-bold text-red-400"
+                )
+                ui.label(
+                    "Permanently delete a pending order or an open/closed "
+                    "trade. Pending orders are cancelled, active trades "
+                    "release reserved stop risk, and closed trades reverse "
+                    "their realized PnL."
+                ).classes("text-sm text-gray-400")
+
+                def all_trade_delete_options() -> dict[str, str]:
+                    return {
+                        item["id"]: (
+                            f"{item['symbol']} · "
+                            f"{str(item['side']).upper()} · "
+                            f"{str(item['status']).upper()} · "
+                            f"{item['id'][:8]}"
+                        )
+                        for item in reversed(db.list_trades())
+                    }
+
+                trade_delete_select = ui.select(
+                    all_trade_delete_options(),
+                    label="Trade to delete",
+                    clearable=True,
+                ).props("outlined").classes("w-full")
+                trade_delete_details = ui.label(
+                    "Select a trade to review the effect."
+                ).classes("text-xs text-gray-400")
+
+                def load_trade_delete_details(_event=None) -> None:
+                    trade_id = trade_delete_select.value
+                    if not trade_id:
+                        trade_delete_details.set_text(
+                            "Select a trade to review the effect."
+                        )
+                        return
+                    try:
+                        item = db.get_trade(trade_id)
+                        if item["status"] == "closed":
+                            trade_delete_details.set_text(
+                                f"Closed {item['symbol']} trade · net PnL "
+                                f"{item.get('net_pnl', '0')} USDT will be "
+                                "reversed."
+                            )
+                        elif item["status"] == "pending":
+                            trade_delete_details.set_text(
+                                f"Pending {item['symbol']} limit order · "
+                                f"reserved risk {item.get('risk_amount', '0')} "
+                                "USDT will be released."
+                            )
+                        elif item["status"] == "open":
+                            trade_delete_details.set_text(
+                                f"Open {item['symbol']} trade · reserved risk "
+                                f"{item.get('risk_amount', '0')} USDT will "
+                                "be released."
+                            )
+                        else:
+                            trade_delete_details.set_text(
+                                f"{str(item['status']).title()} "
+                                f"{item['symbol']} order · its audit row will "
+                                "be permanently removed."
+                            )
+                    except Exception as exc:
+                        trade_delete_details.set_text(str(exc))
+
+                def refresh_trade_delete_options() -> None:
+                    options = all_trade_delete_options()
+                    selected = trade_delete_select.value
+                    trade_delete_select.options = options
+                    if selected not in options:
+                        trade_delete_select.value = None
+                    trade_delete_select.update()
+                    load_trade_delete_details()
+
+                trade_delete_select.on(
+                    "change",
+                    load_trade_delete_details,
+                )
+                ledger_editor_hooks[
+                    "refresh_trade_delete_options"
+                ] = refresh_trade_delete_options
+
+                with ui.dialog() as trade_delete_dialog:
+                    with ui.card().classes("w-full max-w-lg p-5"):
+                        ui.label("Permanently delete trade?").classes(
+                            "text-xl font-bold text-red-400"
+                        )
+                        trade_delete_confirmation = ui.label("").classes(
+                            "text-sm text-gray-300"
+                        )
+                        ui.label(
+                            "This action cannot be undone."
+                        ).classes("text-sm font-bold text-red-300")
+
+                        async def confirm_trade_deletion() -> None:
+                            trade_id = trade_delete_select.value
+                            if not trade_id:
+                                trade_delete_dialog.close()
+                                return
+                            try:
+                                deleted = await asyncio.to_thread(
+                                    db.delete_trade,
+                                    trade_id,
+                                )
+                                await asyncio.to_thread(
+                                    workspace.portfolio.delete_from,
+                                    deleted["opened_at"],
+                                )
+                                ledger_live_state["snapshots"] = (
+                                    workspace.portfolio.list_for_chart()
+                                )
+                                if trade_select.value == trade_id:
+                                    trade_select.value = None
+                                    trade_select.update()
+                                    persist(highlight_trade_id=None)
+                                trade_delete_select.value = None
+                                trade_delete_dialog.close()
+                                await refresh_all()
+                                ui.notify(
+                                    "Trade deleted permanently.",
+                                    type="positive",
+                                )
+                            except Exception as exc:
+                                trade_delete_dialog.close()
+                                ui.notify(str(exc), type="negative")
+
+                        with ui.row().classes(
+                            "w-full justify-end gap-3 mt-3"
+                        ):
+                            ui.button(
+                                "Cancel",
+                                on_click=trade_delete_dialog.close,
+                            ).props("outline")
+                            ui.button(
+                                "Delete permanently",
+                                on_click=confirm_trade_deletion,
+                                icon="delete_forever",
+                            ).props("unelevated color=negative")
+
+                def request_trade_deletion() -> None:
+                    if state.get("execution_mode") != "paper":
+                        ui.notify(
+                            "Virtual trade deletion is available only in "
+                            "Paper mode.",
+                            type="warning",
+                        )
+                        return
+                    trade_id = trade_delete_select.value
+                    if not trade_id:
+                        ui.notify("Select a trade first.", type="warning")
+                        return
+                    item = db.get_trade(trade_id)
+                    trade_delete_confirmation.set_text(
+                        f"{item['symbol']} · "
+                        f"{str(item['side']).upper()} · "
+                        f"{str(item['status']).upper()} · "
+                        f"{item['id'][:8]}"
+                    )
+                    trade_delete_dialog.open()
+
+                ui.button(
+                    "Delete selected trade",
+                    on_click=request_trade_deletion,
+                    icon="delete",
+                ).props("unelevated color=negative")
+
             # Populate the ledger automatically when the tab is created.
-            ui.timer(0.5, refresh_all, once=True)
+            page_timer(0.5, refresh_all, once=True)
 
         with ui.tab_panel(account_tab):
-            ui.label("CAPITAL ACCOUNT").classes(
+            ui.label("ACCOUNT OVERVIEW").classes(
                 "text-xl font-bold text-green-400"
             )
             ui.label(
-                "Deposits and withdrawals are virtual cash-flow events. "
-                "They change available capital but are not counted as "
-                "trading profit."
+                "The selected platform is authoritative. BloFin Mode reads "
+                "exchange funds and history; Paper Mode exposes the virtual "
+                "cash-flow ledger."
             ).classes("text-sm text-gray-400")
 
-            account_summary = db.account_summary()
-            with ui.row().classes("w-full gap-4 flex-wrap"):
-                for label, value in (
-                    (
-                        "Starting capital",
-                        f"{money(account_summary['initial_capital'])} USDT",
-                    ),
-                    (
-                        "Total deposits",
-                        f"{money(account_summary['total_deposits'])} USDT",
-                    ),
-                    (
-                        "Total withdrawals",
-                        f"{money(account_summary['total_withdrawals'])} USDT",
-                    ),
-                    (
-                        "Current realized capital",
-                        f"{money(account_summary['realized_capital'])} USDT",
-                    ),
-                ):
-                    with ui.card().classes("grow min-w-44 p-4"):
-                        ui.label(label).classes("caption")
-                        ui.label(value).classes("metric")
+            user_account_summary_cards()
 
-            with ui.card().classes("w-full max-w-2xl p-5"):
+            with ui.card().classes("w-full max-w-2xl p-4"):
+                ui.label("ACCOUNT HISTORY FILTER").classes(
+                    "text-sm font-bold text-green-400"
+                )
+                ui.label(
+                    "Show account history from this date onward. The setting "
+                    "is stored in MariaDB per user and survives logout/restart. "
+                    "It applies to both Paper and BloFin."
+                ).classes("text-xs text-gray-400")
+                with ui.row().classes("w-full gap-3 items-end"):
+                    history_from_i = ui.input(
+                        "From date (saved per user)",
+                        value=state.get("account_history_from") or "",
+                    ).props("outlined dense type=date").classes("grow")
+
+                    async def apply_history_filter(_event=None) -> None:
+                        raw = str(history_from_i.value or "").strip()
+                        normalized = raw or None
+                        if (
+                            normalized is not None
+                            and _account_history_begin_ms(normalized) is None
+                        ):
+                            ui.notify(
+                                "Choose a valid date.",
+                                type="warning",
+                            )
+                            return
+
+                        persist(account_history_from=normalized)
+                        blofin_account_state["last_history_fetch_ms"] = 0
+
+                        if state.get("execution_mode") == "blofin_live":
+                            try:
+                                await refresh_blofin_account("live")
+                            except Exception as exc:
+                                ui.notify(
+                                    f"Could not refresh BloFin history: {exc}",
+                                    type="negative",
+                                )
+
+                        user_capital_ledger.refresh()
+                        user_trades_table.refresh()
+                        try:
+                            portfolio_plot.figure = (
+                                selected_portfolio_figure()
+                            )
+                            portfolio_plot.update()
+                        except (NameError, UnboundLocalError):
+                            pass
+
+                    history_from_i.on_value_change(
+                        apply_history_filter
+                    )
+
+                    async def clear_history_filter() -> None:
+                        history_from_i.value = ""
+                        history_from_i.update()
+                        await apply_history_filter()
+
+                    ui.button(
+                        "All history",
+                        on_click=clear_history_filter,
+                        icon="history",
+                    ).props("outline")
+
+            virtual_cash_flow_card = ui.card().classes(
+                "w-full max-w-2xl p-5"
+            )
+            paper_only_components.append(virtual_cash_flow_card)
+            virtual_cash_flow_card.set_visibility(
+                state.get("execution_mode") == "paper"
+            )
+            with virtual_cash_flow_card:
                 ui.label("VIRTUAL CASH FLOW").classes(
                     "text-lg font-bold text-green-400"
                 )
@@ -3963,6 +7156,13 @@ def index() -> None:
                     ).props("outlined").classes("grow")
 
                 async def apply_cash_flow(kind: str) -> None:
+                    if state.get("execution_mode") != "paper":
+                        ui.notify(
+                            "Virtual deposits and withdrawals are available "
+                            "only in Paper mode.",
+                            type="warning",
+                        )
+                        return
                     try:
                         transaction = db.adjust_capital(
                             kind=kind,
@@ -3977,22 +7177,32 @@ def index() -> None:
                         now = datetime.now().astimezone().isoformat(
                             timespec="seconds"
                         )
-                        workspace.portfolio.append(
-                            summary,
-                            timestamp=now,
-                            force=True,
-                        )
+                        live_snapshot = {
+                            "timestamp": now,
+                            "live_equity": summary["live_equity"],
+                            "live_yield_pct": summary["live_yield_pct"],
+                            "unrealized_pnl": summary["unrealized_pnl"],
+                            "realized_capital": summary[
+                                "realized_capital"
+                            ],
+                        }
                         ledger_live_state["snapshots"] = (
-                            workspace.portfolio.list()
+                            workspace.portfolio.list_for_chart()
+                            + [live_snapshot]
                         )
                         ledger_live_state["summary"] = summary
                         user_metrics.refresh()
                         user_live_portfolio_metrics.refresh()
+                        user_account_summary_cards.refresh()
                         user_capital_ledger.refresh()
-                        portfolio_plot.figure = portfolio_yield_figure(
-                            db,
-                            ledger_live_state,
+                        refresh_capital_delete_options = (
+                            ledger_editor_hooks.get(
+                                "refresh_capital_delete_options"
+                            )
                         )
+                        if callable(refresh_capital_delete_options):
+                            refresh_capital_delete_options()
+                        portfolio_plot.figure = selected_portfolio_figure()
                         portfolio_plot.update()
                         ui.notify(
                             f"{transaction['label']} recorded.",
@@ -4015,16 +7225,180 @@ def index() -> None:
                         icon="payments",
                     ).props("outline color=negative")
 
-            ui.label("CAPITAL TRANSACTIONS").classes(
+            ui.label("ACCOUNT ACTIVITY").classes(
                 "text-lg font-bold text-green-400 mt-4"
             )
+            ui.label(
+                "BloFin Mode shows exchange position history. Paper Mode "
+                "shows deposits, withdrawals, and immutable initial capital."
+            ).classes("text-xs text-gray-400")
             user_capital_ledger()
+
+            delete_cash_flow_card = ui.card().classes(
+                "w-full max-w-2xl p-5 mt-4 border border-red-900"
+            )
+            paper_only_components.append(delete_cash_flow_card)
+            delete_cash_flow_card.set_visibility(
+                state.get("execution_mode") == "paper"
+            )
+            with delete_cash_flow_card:
+                ui.label("DELETE CASH-FLOW ENTRY").classes(
+                    "text-lg font-bold text-red-400"
+                )
+                ui.label(
+                    "Delete a virtual deposit or withdrawal. The initial "
+                    "capital cannot be deleted. Account totals and later "
+                    "running balances are recalculated automatically."
+                ).classes("text-sm text-gray-400")
+
+                def capital_delete_options() -> dict[str, str]:
+                    return {
+                        item["id"]: (
+                            f"{item['label']} · {item['amount']} USDT · "
+                            f"{item['timestamp']}"
+                        )
+                        for item in reversed(
+                            db.list_capital_transactions()
+                        )
+                    }
+
+                capital_delete_select = ui.select(
+                    capital_delete_options(),
+                    label="Deposit or withdrawal to delete",
+                    clearable=True,
+                ).props("outlined").classes("w-full")
+                capital_delete_details = ui.label(
+                    "Select a cash-flow entry to review the effect."
+                ).classes("text-xs text-gray-400")
+
+                def load_capital_delete_details(_event=None) -> None:
+                    transaction_id = capital_delete_select.value
+                    if not transaction_id:
+                        capital_delete_details.set_text(
+                            "Select a cash-flow entry to review the effect."
+                        )
+                        return
+                    try:
+                        item = db.get_capital_transaction(transaction_id)
+                        reverse_action = (
+                            "subtracted from"
+                            if item["kind"] == "deposit"
+                            else "restored to"
+                        )
+                        capital_delete_details.set_text(
+                            f"{item['label']} · {item['amount']} USDT will be "
+                            f"{reverse_action} realized capital."
+                        )
+                    except Exception as exc:
+                        capital_delete_details.set_text(str(exc))
+
+                def refresh_capital_delete_options() -> None:
+                    options = capital_delete_options()
+                    selected = capital_delete_select.value
+                    capital_delete_select.options = options
+                    if selected not in options:
+                        capital_delete_select.value = None
+                    capital_delete_select.update()
+                    load_capital_delete_details()
+
+                capital_delete_select.on(
+                    "change",
+                    load_capital_delete_details,
+                )
+                ledger_editor_hooks[
+                    "refresh_capital_delete_options"
+                ] = refresh_capital_delete_options
+
+                with ui.dialog() as capital_delete_dialog:
+                    with ui.card().classes("w-full max-w-lg p-5"):
+                        ui.label(
+                            "Permanently delete cash-flow entry?"
+                        ).classes(
+                            "text-xl font-bold text-red-400"
+                        )
+                        capital_delete_confirmation = ui.label("").classes(
+                            "text-sm text-gray-300"
+                        )
+                        ui.label(
+                            "This action cannot be undone."
+                        ).classes("text-sm font-bold text-red-300")
+
+                        async def confirm_capital_deletion() -> None:
+                            transaction_id = capital_delete_select.value
+                            if not transaction_id:
+                                capital_delete_dialog.close()
+                                return
+                            try:
+                                deleted = await asyncio.to_thread(
+                                    db.delete_capital_transaction,
+                                    transaction_id,
+                                )
+                                await asyncio.to_thread(
+                                    workspace.portfolio.delete_from,
+                                    deleted["timestamp"],
+                                )
+                                ledger_live_state["snapshots"] = (
+                                    workspace.portfolio.list_for_chart()
+                                )
+                                capital_delete_select.value = None
+                                capital_delete_dialog.close()
+                                await refresh_all()
+                                ui.notify(
+                                    "Cash-flow entry deleted permanently.",
+                                    type="positive",
+                                )
+                            except Exception as exc:
+                                capital_delete_dialog.close()
+                                ui.notify(str(exc), type="negative")
+
+                        with ui.row().classes(
+                            "w-full justify-end gap-3 mt-3"
+                        ):
+                            ui.button(
+                                "Cancel",
+                                on_click=capital_delete_dialog.close,
+                            ).props("outline")
+                            ui.button(
+                                "Delete permanently",
+                                on_click=confirm_capital_deletion,
+                                icon="delete_forever",
+                            ).props("unelevated color=negative")
+
+                def request_capital_deletion() -> None:
+                    if state.get("execution_mode") != "paper":
+                        ui.notify(
+                            "Virtual cash-flow deletion is available only in "
+                            "Paper mode.",
+                            type="warning",
+                        )
+                        return
+                    transaction_id = capital_delete_select.value
+                    if not transaction_id:
+                        ui.notify(
+                            "Select a deposit or withdrawal first.",
+                            type="warning",
+                        )
+                        return
+                    item = db.get_capital_transaction(transaction_id)
+                    capital_delete_confirmation.set_text(
+                        f"{item['label']} · {item['amount']} USDT · "
+                        f"{item['timestamp']}"
+                    )
+                    capital_delete_dialog.open()
+
+                ui.button(
+                    "Delete selected entry",
+                    on_click=request_capital_deletion,
+                    icon="delete",
+                ).props("unelevated color=negative")
 
             ui.label("INTEGRATIONS").classes(
                 "text-lg font-bold text-green-400 mt-6"
             )
+            user_blofin_credentials_panel()
             user_telegram_panel()
-            ui.timer(5.0, user_telegram_panel.refresh)
+            page_timer(5.0, user_telegram_panel.refresh)
+            user_price_alerts_panel()
 
     render_footer()
 

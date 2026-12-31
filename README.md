@@ -6,13 +6,67 @@ A dark green multi-user Python dashboard for conservative position sizing, Maria
 
 ```text
 realized capital = initial capital + net PnL from closed trades
-open stop risk   = sum of stop risk from all open trades
+reserved stop risk = sum of stop risk from pending orders and open trades
 sizing capital   = realized capital - open stop risk
 new trade risk   = sizing capital * maximum loss percentage
 quantity         = new trade risk / absolute(entry - stop)
 ```
 
-Every open trade is therefore assumed to hit its stop before the next position is sized.
+Every pending order and open trade is therefore assumed to hit its stop before
+the next position is sized.
+
+## Market and limit orders
+
+The calculator supports two virtual order types:
+
+- **Market** fetches a fresh Binance Spot quote and immediately records the
+  position at that price.
+- **Limit** stores a pending order at the entered price and reserves its full
+  stop risk immediately.
+
+The process-wide backend monitor checks pending orders independently of browser
+sessions. A long limit fills when a completed one-minute candle's low reaches
+the limit; a short limit fills when its high reaches the limit. The fill is
+recorded exactly at the configured limit price. The fill candle is not also
+used for SL/TP resolution because OHLC data cannot prove the intraminute event
+order. If the service was offline, completed candles are replayed oldest-first
+after restart. These are virtual ledger fills and no exchange order is sent.
+
+### Exchange-ready order controls
+
+The calculator also stores BloFin-compatible execution intent:
+
+- `market`, `limit`, `post_only`, `ioc`, and `fok` order types;
+- cross or isolated margin;
+- one-way or hedge position mode;
+- reduce-only intent;
+- independent last, mark, or index trigger source for TP and SL;
+- client order ID, requested quantity, filled quantity, remaining quantity,
+  average fill price, cancellation and rejection metadata.
+
+Post-only orders are rejected when they would immediately take liquidity.
+IOC and FOK orders fill completely when currently marketable or are cancelled;
+partial order-book execution is deliberately not simulated yet. Pending-order
+cancellation preserves an auditable `CANCELLED` ledger row and releases its
+reserved risk.
+
+The global header includes a prominent **Paper mode / BloFin real API**
+platform toggle immediately to the left of the user email address. Paper Mode
+is the default. To select BloFin, save a LIVE connection in
+the Account tab and pass **Test connection** first. BloFin mode then replaces
+the main fund cards with authenticated futures equity and available-equity
+values and uses `availableEquity` for calculator sizing. It never silently
+falls back to paper funds after an API failure.
+
+The selected execution mode is stored in the MariaDB `user_settings` row for
+that specific user. It is restored on the user's next login and is also used
+by Telegram `/portfolio`, `/trades`, and `/status`; one user's selection never
+changes another user's dashboard.
+
+This read-only account mode does not enable order submission. The trade domain
+continues to reject non-paper execution until the order provider,
+reconciliation worker, risk gates, and explicit trading enablement are
+implemented.
 
 ## Automatic closing
 
@@ -108,7 +162,10 @@ Migration does not delete the source files.
 - live ticker price refresh;
 - entry, stop and target overlays;
 - position preview and trade creation;
+- market orders and background-monitored pending limit orders;
 - searchable/sortable open and closed trade ledger;
+- a dedicated open-positions table directly below the market chart;
+- confirmed **Close at market** action on every open virtual position;
 - automatic close reason and trigger-candle timestamp.
 
 ## Files
@@ -122,7 +179,8 @@ Migration does not delete the source files.
 - `check_mariadb.py` — connection and row-count diagnostics
 - `shared_market_data.py` — process-wide Binance request coalescing/cache
 - `market_data.py` — Binance Spot REST client
-- `monitor.py` / `multi_user_monitor.py` — completed-candle exit monitoring
+- `monitor.py` / `multi_user_monitor.py` — limit-fill and exit monitoring
+- `portfolio_history.py` — offline portfolio reconstruction from candle closes
 - `trade_manager.py` — position-sizing and trade-domain calculations
 
 ## Important limitations
@@ -132,6 +190,7 @@ Migration does not delete the source files.
 - A candle trigger is not guaranteed to equal a real fill because slippage and
   gaps are not simulated.
 - The monitor records exits in MariaDB; it does not place exchange orders.
+- Saving BloFin credentials does not enable exchange order placement.
 - Keep the NiceGUI application on one worker because the shared market-data
   cache is process-local. MariaDB itself remains the shared durable store.
 
@@ -224,8 +283,11 @@ The Trade Ledger page now contains a graph above the trade entries. It combines:
 - live total portfolio yield, including open positions;
 - real-time unrealized PnL for every open symbol.
 
-Open-position prices are retrieved every 10 seconds. The dashboard keeps the
-latest two hours of 10-second live graph samples in memory. Realized history and persistent live samples remain available from MariaDB after restarting.
+Open-position prices are retrieved every 10 seconds for the temporary live
+endpoint. Independently, the process-wide monitor stores completed-minute
+portfolio points and reconstructs missing offline periods from historical
+candles. Realized history and persistent minute samples remain available from
+MariaDB after logout or restart.
 
 ## Candle-only chart scaling
 
@@ -547,10 +609,81 @@ loss.
 
 ## Persistent portfolio graph
 
-Each account has isolated rows in the `portfolio_snapshots` MariaDB table. The UI refreshes every
-10 seconds and persists one sample per minute, plus immediate samples after
-deposits or withdrawals. The graph therefore survives logout, browser refresh,
-and application restart.
+Each account has isolated rows in the `portfolio_snapshots` MariaDB table. The
+background monitor persists one sample per completed minute while positions
+exist. Missing periods are reconstructed from the trade/cash-flow ledger and
+historical candles, so recording does not depend on a browser session. The
+initial-capital point is always retained.
+
+## Manual market close
+
+Every open row in the Trade Ledger has a **Close at market** button. Opening
+the confirmation retrieves a fresh public quote and shows the estimated PnL.
+Confirming retrieves the quote again, records that exact price with close reason
+`manual_market` and source `dashboard_market_price`, then refreshes capital,
+portfolio history, and the ledger. This only closes the virtual journal entry;
+it never submits an exchange order.
+
+## Encrypted BloFin API credential vault
+
+The Account tab can store separate BloFin demo and live API credentials. API
+key, secret, and passphrase are authenticated-encrypted with Fernet using a key
+derived from the server-side `APP_STORAGE_SECRET`. Only a last-four-character
+key hint and declared permissions return to the UI; decrypted credentials are
+available solely to server-side exchange adapters and never sent to the
+browser.
+
+Credential storage has these safeguards:
+
+- `APP_STORAGE_SECRET` must contain at least 32 characters;
+- generated local secret files are restricted to mode `0600` where supported;
+- browser input fields are password fields and are cleared immediately after
+  a successful save;
+- `TRANSFER` cannot be selected in the UI;
+- storing or replacing credentials always leaves `trading_enabled = false`;
+- removal requires an explicit confirmation and deletes all ciphertext;
+- changing `APP_STORAGE_SECRET` makes existing credentials undecryptable.
+
+Install the new table before starting this release:
+
+```bash
+sudo mariadb position_control < add_exchange_connections.sql
+```
+
+Use a BloFin demo READ-only, IP-bound key first. The **Test connection** action
+authenticates against BloFin, checks API-key information, reads the futures
+balance, records the verification time, and displays available equity. It does
+not submit exchange orders or enable trading.
+
+To use the live account as the calculator's capital source:
+
+1. Save credentials with environment **Live account**.
+2. Press **Test connection** on the saved LIVE connection.
+3. Select **BloFin real API** from the header switch immediately left of the
+   user email address.
+
+The dashboard then displays BloFin total equity as **Portfolio value**, plus
+available equity, cash
+balance, order-frozen margin, and unrealized PnL. Position sizing uses BloFin
+`availableEquity`; the virtual ledger is not subtracted from or combined with
+the exchange balance. Switching back to Paper Mode restores paper-ledger
+metrics and sizing.
+
+The platform selection applies to the complete account view. In BloFin Mode:
+
+- paper positions, orders, PnL, chart overlays, and equity snapshots are not
+  rendered;
+- open positions come from `/api/v1/account/positions`;
+- active orders come from `/api/v1/trade/orders-pending`;
+- recent realized position history comes from
+  `/api/v1/account/positions-history`;
+- the performance graph contains only BloFin `totalEquity` samples collected
+  while the web session is active;
+- virtual deposit, withdrawal, correction, deletion, and market-close controls
+  are hidden or rejected.
+
+Switching back to Paper Mode restores the unchanged virtual database. The two
+data providers are never added together.
 
 ## Shared market-data hub
 
@@ -642,11 +775,14 @@ previous cached favicon.
 
 The login page displays a visible disclaimer explaining that:
 
-- the platform does not provide financial advice;
-- stored trades are virtual records and not real exchange orders;
-- the platform is a personal-use position-planning, risk-calculation,
-  journaling, and trade-order-book tool;
-- users remain responsible for their own financial decisions and real trades.
+- the platform does not provide financial, investment, tax, or legal advice;
+- Paper Mode records virtual activity and never submits an exchange order;
+- BloFin Real API Mode is separately enabled and may submit, cancel, or close
+  real orders with real gains, losses, fees, funding, and liquidation risk;
+- saving credentials does not enable trading;
+- users must protect their API keys, review orders, and monitor BloFin directly;
+- exchange, network, market-data, API, software, and reconciliation failures
+  can affect real execution.
 
 ## Native NiceGUI PNG favicon
 
@@ -685,13 +821,12 @@ delivery diagnostics remain available to administrators.
 
 ## Disclaimer acceptance and liability
 
-Use of the platform is explicitly at the user's own responsibility and risk.
-By logging in, the user confirms that they understand and accept full
-responsibility for using the platform.
-
-The disclaimer also states that AcidByte is not liable for the user's
-decisions, actions, real trades, losses, damages, or other consequences arising
-from use of the platform.
+By logging in or enabling an API connection, the user accepts responsibility
+for the platform's use, trading decisions, orders, losses, damages, tax
+obligations, and other consequences. The disclaimer states that AcidByte does
+not guarantee availability, execution, profitability, data accuracy, or loss
+prevention and is not liable for the user's decisions, actions, exchange
+activity, or resulting losses.
 
 ## Reliable MariaDB trade ledger
 
@@ -740,15 +875,24 @@ The portfolio-performance chart includes these fixed range buttons:
 1D  1W  1M  6M  1Y  4Y  ALL
 ```
 
-The buttons only change the visible time window. Stored portfolio samples are
-not aggregated or removed. Plotly's existing `uirevision` keeps the selected
-range stable while live data is refreshed.
+The buttons only change the visible time window. Raw completed-minute samples
+remain in MariaDB. For browser performance, older display buckets retain their
+first, last, minimum, and maximum return/PnL points. Plotly's existing
+`uirevision` keeps the selected range stable while live data is refreshed.
 
-## Telegram SL/TP notifications
+## Telegram trade notifications
 
 Users can connect a private Telegram chat from the **Account** tab. The
 dashboard creates a short-lived, single-use deep link. Opening the link and
 pressing **Start** links that Telegram chat to the logged-in account.
+
+When trade alerts are enabled, Telegram monitors both sources independently:
+
+- paper limit fills and paper TP/SL closures;
+- real BloFin filled orders and triggered BloFin TP/SL orders.
+
+The selected display mode does not disable alerts from the other source. Both
+outboxes deduplicate events and retry failed deliveries.
 
 After linking:
 
@@ -762,12 +906,17 @@ Trade-close events use a MariaDB outbox. Missing SL/TP notifications are
 reconstructed from closed trades after a restart, and failed sends remain
 pending for retry.
 
+BloFin history is baselined on first activation so existing historical orders
+are not sent as new alerts. Subsequent exchange events are stored in
+`telegram_exchange_outbox` before delivery.
+
 ### Existing MariaDB installation
 
 Run the migration as root before starting the new application version:
 
 ```bash
 sudo mariadb position_control < add_telegram_tables.sql
+sudo mariadb position_control < add_telegram_blofin_alerts.sql
 ```
 
 ### Bot configuration
@@ -792,9 +941,11 @@ Restart the application after changing `.env`.
 ## Telegram command menu and account onboarding
 
 The bot provides a persistent button menu for every interaction. Linked users
-can request live portfolio status, list open trades, enable or disable SL/TP
-alerts, send a test alert, inspect connection status, open the website, view
-help, or disconnect Telegram.
+can request the selected Paper/BloFin portfolio status, list the selected
+source's open positions, inspect the selected mode and connection status, open
+the website, view help, donate, or disconnect Telegram. Alert preferences and
+test delivery are intentionally omitted from the compact keyboard; they remain
+available through the Account page and slash commands.
 
 Commands are also available:
 
@@ -839,3 +990,166 @@ The bot displays the AcidByte ETH/BNB EVM address as copyable code:
 It also provides Etherscan and BscScan buttons for independent address
 verification. Users are reminded to select the correct EVM network and verify
 the address before sending.
+
+## Deleting trades and cash-flow entries
+
+Users can permanently delete open or closed trades from the **Trade ledger**.
+Deleting an open trade releases its reserved stop risk. Deleting a closed
+trade reverses its net PnL from realized capital and realized PnL.
+
+The **Deposits / Withdrawals** table begins with an immutable **Initial
+capital** row, followed by all virtual deposits and withdrawals in
+chronological order. Users can delete a deposit or withdrawal through a
+confirmation dialog. Account totals and later running balances are rebuilt
+automatically. A deletion is blocked when it would make capital zero/negative
+or consume capital reserved for open-trade stop risk.
+
+Portfolio samples from the affected event onward are removed so the chart does
+not retain values from deleted history. No database migration is required.
+
+
+## Telegram price-level alerts
+
+Telegram-connected users can create one-shot market-price alerts from the Market Chart or the bot. Alerts run in the background while the user is offline and are independent of the Paper/BloFin trade-notification toggle.
+
+Bot commands:
+
+```text
+/alerts
+/alert BTCUSDT above 70000
+/alert BTCUSDT below 60000 Buy-zone reminder
+/delalert 1a2b3c4d
+/rearm 1a2b3c4d
+```
+
+The monitor checks live prices every five seconds by default and also inspects one-minute candle highs/lows after the alert-creation minute, reducing the chance of missing a short-lived level touch between polls. Each alert fires once until re-armed.
+
+Existing MariaDB installations must run:
+
+```bash
+sudo mariadb position_control < add_price_alerts.sql
+```
+## BloFin LIVE order execution
+
+BloFin Real API mode can submit real futures orders when all gates are open:
+
+1. the LIVE API key is saved and authenticated;
+2. the key has READ + TRADE permission and no TRANSFER permission is needed;
+3. the VPS IP addresses are bound at BloFin;
+4. `BLOFIN_LIVE_TRADING_SERVER_ENABLED=1` is set in `.env`;
+5. the user enables **REAL BloFin order placement** in Account;
+6. the user selects **BloFin real API** and confirms each individual order.
+
+Supported live actions are Market, Limit, Post-only, IOC and FOK orders, attached market TP/SL, Cross/Isolated intent, One-way/Hedge position-side validation, leverage setting, active-order cancellation, and full market close using a reduce-only order. Position Control converts calculator base quantity to BloFin contract size using the exchange instrument metadata before submission.
+
+Existing installations must run:
+
+```bash
+sudo mariadb position_control < add_exchange_orders.sql
+```
+
+The `exchange_orders` table is a local audit record; the BloFin account remains authoritative for positions, active orders, fills, fees and PnL.
+
+## BloFin live runtime fixes
+
+Live leverage values are normalized to BloFin's whole-number API format before
+`POST /api/v1/account/set-leverage`. For example, the NiceGUI value `3.00` is
+sent as `"3"`.
+
+The real-trading enable switch also keeps its asynchronous callback inside the
+NiceGUI client context; it no longer detaches `ui.notify()` and refresh calls
+into a background task with an empty slot stack.
+
+## BloFin TP/SL chart overlays
+
+BloFin mode now retrieves `GET /api/v1/trade/orders-tpsl-pending` during the
+normal account refresh. Active TP and SL trigger prices are matched to the
+exchange position by instrument and `positionSide` and rendered on the Market
+Chart. Trigger source (LAST/MARK/INDEX) is included in the label.
+
+## BloFin Telegram TP/SL classification
+
+BloFin TP/SL Telegram notifications use completed futures order history as the
+authoritative source. `orderCategory=tp` produces a take-profit alert and
+`orderCategory=sl` produces a stop-loss alert, regardless of whether realized
+PnL is positive or negative.
+
+This fixes profitable stop exits such as a short whose stop was moved beyond
+break-even. Dedicated TP/SL history remains a conservative compatibility
+fallback and is never guessed when both TP and SL trigger fields are present.
+
+## Account history date filter and client-safe timers
+
+The Account tab includes a per-user **From date** filter. Paper capital history
+is filtered locally. BloFin position history sends the selected date to
+`/api/v1/account/positions-history` using the exchange `begin` timestamp and
+paginates older result pages when required.
+
+Dashboard refresh timers are rooted directly on the NiceGUI page client.
+Repeating timers are deactivated when the browser disconnects, reactivated on
+reconnect, and cancelled when the client is deleted. One-shot timers are
+cancelled on disconnect. This prevents timers from retaining deleted tab or
+refreshable-component slots.
+
+## Account history filter v13
+
+The account-history date is stored in the existing per-user MariaDB
+`user_settings` JSON row. Each user therefore keeps an independent filter
+across logout, restart, and different browser sessions.
+
+For BloFin, the selected date is sent to
+`GET /api/v1/account/positions-history` through the exchange `begin` filter.
+The returned exchange rows are rendered directly; the UI no longer applies a
+second `updateTime` filter that could accidentally remove a valid history row.
+Paper cash-flow history continues to use the local date filter.
+
+## Account history filter v14
+
+BloFin date filtering is based on the position-history `updateTime` value,
+which is the same timestamp displayed in AcidByte's **Updated** column.
+
+When a date is selected, AcidByte paginates
+`GET /api/v1/account/positions-history` newest-first using `historyId`/`after`
+and filters those records locally by `updateTime`. It deliberately does not
+send BloFin's `begin` parameter for this UI filter. This correctly handles a
+position opened before the selected date but closed/updated after it.
+
+`account_history_from` remains in the existing per-user MariaDB settings JSON,
+so each account remembers its own date across logout, restart and browsers.
+
+## Mode-separated portfolio history v15
+
+The Portfolio Performance chart now follows the same per-user **From date**
+setting as Account History.
+
+- Paper mode renders only the virtual ledger and MariaDB paper portfolio
+  snapshots at or after the selected date.
+- BloFin mode renders only BloFin position-history events plus BloFin live
+  account-equity samples.
+- The two sources are never combined in one figure.
+
+BloFin does not expose historical `totalEquity` snapshots through position
+history, so the pre-live BloFin curve is reconstructed from the exchange
+`realizedPnl + fee` deltas and anchored to the current exchange realized
+equity. The current BloFin `totalEquity` remains the live endpoint. This
+reconstruction is deliberately labelled in the chart and does not use any
+Paper balance or Paper snapshot.
+
+When **All history** is selected, BloFin position history is paginated instead
+of silently stopping at the newest 100 records.
+
+## Portfolio chart display switch v16
+
+Portfolio Performance now has a per-user display switch:
+
+- **Portfolio size**: USDT equity/portfolio value.
+- **% gain since start**: percentage change relative to the first available
+  portfolio point inside the saved **From date** range. That first point is
+  always 0.00%.
+
+The setting is stored as `portfolio_chart_mode` in the existing per-user
+settings JSON and therefore survives logout, restart and different browsers.
+
+The display switch does not change data ownership. Paper mode renders only
+Paper portfolio history/live equity; BloFin mode renders only BloFin
+history/live equity. Sources are never mixed.

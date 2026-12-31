@@ -61,6 +61,34 @@ class PortfolioSnapshotStoreTests(unittest.TestCase):
             )
             self.assertEqual(len(store.list()), 2)
 
+    def test_delete_from_removes_affected_samples(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            store = PortfolioSnapshotStore(
+                Path(temp) / "snapshots.json",
+                minimum_interval_seconds=0,
+            )
+            summary = {
+                "live_equity": "100",
+                "live_yield_pct": "0",
+                "unrealized_pnl": "0",
+                "realized_capital": "100",
+            }
+            for day in (1, 2, 3):
+                store.append(
+                    summary,
+                    timestamp=(
+                        f"2026-01-0{day}T00:00:00+00:00"
+                    ),
+                    force=True,
+                )
+            self.assertEqual(
+                store.delete_from(
+                    "2026-01-02T00:00:00+00:00"
+                ),
+                2,
+            )
+            self.assertEqual(len(store.list()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

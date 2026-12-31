@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import datetime, timezone
 from typing import Any
 
@@ -8,6 +9,7 @@ from auth_store import AuthStore
 from market_data import BinanceSpotMarketData
 from shared_market_data import SharedMarketData
 from monitor import TradeMonitor
+from portfolio_history import PortfolioHistoryService
 from user_workspace import UserWorkspaceManager
 
 
@@ -21,11 +23,25 @@ class MultiUserMonitorService:
         market: BinanceSpotMarketData | SharedMarketData,
         *,
         poll_seconds: float = 10.0,
+        portfolio_history: PortfolioHistoryService | None = None,
     ) -> None:
         self.auth_store = auth_store
         self.workspaces = workspaces
         self.market = market
         self.poll_seconds = poll_seconds
+        self.portfolio_history = portfolio_history or PortfolioHistoryService(
+            market,
+            max_points_per_run=max(
+                1,
+                int(
+                    os.getenv(
+                        "PORTFOLIO_BACKFILL_POINTS_PER_CYCLE",
+                        "2000",
+                    )
+                ),
+            ),
+            logger=lambda message: print(message, flush=True),
+        )
         self._task: asyncio.Task | None = None
         self._states: dict[str, dict[str, Any]] = {}
 
@@ -36,6 +52,11 @@ class MultiUserMonitorService:
                 "last_check": None,
                 "last_error": None,
                 "last_closed_count": 0,
+                "last_filled_count": 0,
+                "last_portfolio_sync": None,
+                "last_portfolio_error": None,
+                "portfolio_points_written": 0,
+                "portfolio_points_remaining": 0,
             },
         )
 
@@ -56,18 +77,52 @@ class MultiUserMonitorService:
         )
         state = self.state_for(user_id)
         try:
+            if now_ms is None:
+                current_ms = int(
+                    datetime.now(timezone.utc).timestamp() * 1000
+                )
+                effective_now_ms = (
+                    current_ms // 60_000
+                ) * 60_000 - 1
+            else:
+                effective_now_ms = int(now_ms)
             closed = await asyncio.to_thread(
                 monitor.check_once,
-                now_ms=now_ms,
+                now_ms=effective_now_ms,
             )
             state["last_check"] = datetime.now().strftime("%H:%M:%S")
             state["last_error"] = None
             state["last_closed_count"] = len(closed)
-            return closed
+            state["last_filled_count"] = len(monitor.last_filled)
         except Exception as exc:
             state["last_error"] = str(exc)
             print(f"Monitor error for {email}: {exc}", flush=True)
             return []
+
+        try:
+            result = await asyncio.to_thread(
+                self.portfolio_history.sync_user,
+                workspace,
+                completed_until_ms=effective_now_ms,
+                force_timestamps=[
+                    str(item["closed_at"])
+                    for item in closed
+                    if item.get("closed_at")
+                ],
+            )
+            state["last_portfolio_sync"] = datetime.now().strftime(
+                "%H:%M:%S"
+            )
+            state["last_portfolio_error"] = None
+            state["portfolio_points_written"] = result.written_points
+            state["portfolio_points_remaining"] = result.remaining_points
+        except Exception as exc:
+            state["last_portfolio_error"] = str(exc)
+            print(
+                f"Portfolio history error for {email}: {exc}",
+                flush=True,
+            )
+        return closed
 
     @staticmethod
     def _trade_start_ms(trade: dict[str, Any]) -> int:
@@ -100,7 +155,9 @@ class MultiUserMonitorService:
                 continue
             workspace = self.workspaces.get(user.id, user.email)
             initialized_users.append(user)
-            for trade in workspace.db.list_trades("open"):
+            for trade in workspace.db.list_trades():
+                if trade.get("status") not in {"pending", "open"}:
+                    continue
                 symbol = self.market.normalize_symbol(
                     trade["symbol"]
                 )

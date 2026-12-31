@@ -3,6 +3,15 @@
 The live application uses MariaDB at `127.0.0.1`. The MariaDB root password is
 used once by `setup_mariadb.py` and is never stored.
 
+For an existing installation upgrading to encrypted exchange credentials, run:
+
+```bash
+sudo mariadb position_control < add_exchange_connections.sql
+```
+
+Fresh installations created with `setup_mariadb.py` include this table
+automatically.
+
 ## 1. Install Python dependencies
 
 ```powershell
@@ -100,4 +109,13 @@ run:
 
 ```bash
 .venv/bin/python telegram_diagnostics.py
+```
+
+
+## Price alert migration
+
+For an existing database after adding Telegram price-level alerts:
+
+```bash
+sudo mariadb position_control < add_price_alerts.sql
 ```

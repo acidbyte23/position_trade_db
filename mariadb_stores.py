@@ -307,6 +307,12 @@ class MariaDBDashboardSettings:
         with self._lock:
             return copy.deepcopy(self._settings)
 
+    def refresh(self) -> dict[str, Any]:
+        """Reload settings changed by another page or background consumer."""
+        with self._lock:
+            self._settings = self._load()
+            return copy.deepcopy(self._settings)
+
     def update(self, **changes: Any) -> dict[str, Any]:
         with self._lock:
             self._settings = DashboardSettings._normalize(
@@ -368,6 +374,9 @@ class MariaDBPortfolioSnapshotStore:
             0,
             int(minimum_interval_seconds),
         )
+        # Retained for backwards-compatible construction only. MariaDB is the
+        # durable source of the complete curve; old rows are no longer deleted
+        # merely because a browser-oriented display limit was reached.
         self.maximum_points = max(100, int(maximum_points))
         self._lock = threading.RLock()
 
@@ -392,8 +401,151 @@ class MariaDBPortfolioSnapshotStore:
                 "unrealized_pnl": _decimal_string(row.unrealized_pnl),
                 "realized_capital": _decimal_string(row.realized_capital),
             }
-            for row in rows[-self.maximum_points :]
+            for row in rows
         ]
+
+    def latest_timestamp(self) -> str | None:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                select(portfolio_snapshots.c.timestamp)
+                .where(portfolio_snapshots.c.user_id == self.user_id)
+                .order_by(portfolio_snapshots.c.timestamp.desc())
+                .limit(1)
+            ).first()
+        return None if row is None else str(row.timestamp)
+
+    def timestamps(self) -> list[str]:
+        """Load only timestamps for lightweight gap detection."""
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                select(portfolio_snapshots.c.timestamp)
+                .where(portfolio_snapshots.c.user_id == self.user_id)
+                .order_by(portfolio_snapshots.c.timestamp)
+            ).all()
+        return [str(row.timestamp) for row in rows]
+
+    def upsert_many(self, rows: list[dict[str, Any]]) -> int:
+        """Insert or replace a batch atomically by user and timestamp."""
+        if not rows:
+            return 0
+
+        normalized: list[dict[str, Any]] = []
+        by_timestamp: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            current_iso = _parse_time(
+                str(row["timestamp"])
+            ).isoformat(timespec="seconds")
+            by_timestamp[current_iso] = {
+                "user_id": self.user_id,
+                "timestamp": current_iso,
+                "live_equity": Decimal(str(row["live_equity"])),
+                "live_yield_pct": Decimal(str(row["live_yield_pct"])),
+                "unrealized_pnl": Decimal(str(row["unrealized_pnl"])),
+                "realized_capital": Decimal(
+                    str(row["realized_capital"])
+                ),
+            }
+        normalized = list(by_timestamp.values())
+
+        timestamps = [row["timestamp"] for row in normalized]
+        with self._lock, self.database.begin() as connection:
+            existing = {
+                str(row.timestamp): int(row.id)
+                for row in connection.execute(
+                    select(
+                        portfolio_snapshots.c.id,
+                        portfolio_snapshots.c.timestamp,
+                    ).where(
+                        (portfolio_snapshots.c.user_id == self.user_id)
+                        & portfolio_snapshots.c.timestamp.in_(timestamps)
+                    )
+                )
+            }
+            inserts: list[dict[str, Any]] = []
+            for row in normalized:
+                existing_id = existing.get(str(row["timestamp"]))
+                if existing_id is None:
+                    inserts.append(row)
+                    continue
+                values = dict(row)
+                values.pop("user_id", None)
+                values.pop("timestamp", None)
+                connection.execute(
+                    update(portfolio_snapshots)
+                    .where(portfolio_snapshots.c.id == existing_id)
+                    .values(**values)
+                )
+            if inserts:
+                connection.execute(insert(portfolio_snapshots), inserts)
+        return len(normalized)
+
+    def list_for_chart(
+        self,
+        *,
+        now: str | None = None,
+    ) -> list[dict[str, str]]:
+        """Return the complete timeline at progressively coarser resolution.
+
+        Every one-minute point remains in MariaDB. Older display buckets retain
+        first/last plus extrema for both return and unrealized PnL so long-range
+        charts keep their spikes and drawdowns without sending millions of
+        points to Plotly.
+        """
+        rows = self.list()
+        if len(rows) < 2:
+            return rows
+        reference = _parse_time(now or _iso_now())
+
+        def resolution_seconds(timestamp: str) -> int:
+            age = max(
+                0.0,
+                (reference - _parse_time(timestamp)).total_seconds(),
+            )
+            if age <= 86_400:
+                return 60
+            if age <= 7 * 86_400:
+                return 300
+            if age <= 31 * 86_400:
+                return 900
+            if age <= 183 * 86_400:
+                return 3_600
+            if age <= 366 * 86_400:
+                return 7_200
+            return 28_800
+
+        groups: dict[tuple[int, int], list[dict[str, str]]] = {}
+        for row in rows:
+            seconds = resolution_seconds(row["timestamp"])
+            epoch = int(_parse_time(row["timestamp"]).timestamp())
+            groups.setdefault((seconds, epoch // seconds), []).append(row)
+
+        selected: dict[str, dict[str, str]] = {}
+        for group in groups.values():
+            ordered = sorted(group, key=lambda item: item["timestamp"])
+            candidates = [ordered[0], ordered[-1]]
+            candidates.extend(
+                (
+                    min(
+                        ordered,
+                        key=lambda item: Decimal(item["live_yield_pct"]),
+                    ),
+                    max(
+                        ordered,
+                        key=lambda item: Decimal(item["live_yield_pct"]),
+                    ),
+                    min(
+                        ordered,
+                        key=lambda item: Decimal(item["unrealized_pnl"]),
+                    ),
+                    max(
+                        ordered,
+                        key=lambda item: Decimal(item["unrealized_pnl"]),
+                    ),
+                )
+            )
+            for candidate in candidates:
+                selected[candidate["timestamp"]] = candidate
+        return [selected[key] for key in sorted(selected)]
 
     def append(
         self,
@@ -451,21 +603,33 @@ class MariaDBPortfolioSnapshotStore:
                     .values(**values)
                 )
 
-            excess = connection.execute(
-                select(portfolio_snapshots.c.id)
-                .where(portfolio_snapshots.c.user_id == self.user_id)
-                .order_by(portfolio_snapshots.c.timestamp.desc())
-                .offset(self.maximum_points)
-            ).all()
-            if excess:
-                connection.execute(
-                    delete(portfolio_snapshots).where(
-                        portfolio_snapshots.c.id.in_(
-                            [row.id for row in excess]
-                        )
-                    )
-                )
         return True
+
+    def delete_from(self, timestamp: str) -> int:
+        """Delete this user's portfolio samples at or after a timestamp."""
+        threshold = _parse_time(timestamp)
+        with self._lock, self.database.begin() as connection:
+            rows = connection.execute(
+                select(
+                    portfolio_snapshots.c.id,
+                    portfolio_snapshots.c.timestamp,
+                ).where(
+                    portfolio_snapshots.c.user_id == self.user_id
+                )
+            ).all()
+            delete_ids = [
+                int(row.id)
+                for row in rows
+                if _parse_time(str(row.timestamp)) >= threshold
+            ]
+            if not delete_ids:
+                return 0
+            result = connection.execute(
+                delete(portfolio_snapshots).where(
+                    portfolio_snapshots.c.id.in_(delete_ids)
+                )
+            )
+            return int(result.rowcount or 0)
 
     def clear(self) -> None:
         with self.database.begin() as connection:

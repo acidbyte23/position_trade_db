@@ -19,6 +19,15 @@ class DashboardSettingsTests(unittest.TestCase):
                 liquidity_width_pct=38,
                 active_tab="New trade",
                 trade_side="short",
+                order_type="limit",
+                execution_mode="paper",
+                account_history_from="2026-07-15",
+                portfolio_chart_mode="gain_pct",
+                margin_mode="isolated",
+                position_mode="long_short_mode",
+                reduce_only=True,
+                tp_trigger_price_type="mark",
+                sl_trigger_price_type="index",
                 leverage=5,
                 max_loss_pct=0.75,
                 watchlist=["ETHUSDT", "BTCUSDT", "SOLUSDT"],
@@ -36,6 +45,21 @@ class DashboardSettingsTests(unittest.TestCase):
             self.assertEqual(restored["liquidity_width_pct"], 38)
             self.assertEqual(restored["active_tab"], "New trade")
             self.assertEqual(restored["trade_side"], "short")
+            self.assertEqual(restored["order_type"], "limit")
+            self.assertEqual(restored["execution_mode"], "paper")
+            self.assertEqual(
+                restored["account_history_from"],
+                "2026-07-15",
+            )
+            self.assertEqual(
+                restored["portfolio_chart_mode"],
+                "gain_pct",
+            )
+            self.assertEqual(restored["margin_mode"], "isolated")
+            self.assertEqual(restored["position_mode"], "long_short_mode")
+            self.assertTrue(restored["reduce_only"])
+            self.assertEqual(restored["tp_trigger_price_type"], "mark")
+            self.assertEqual(restored["sl_trigger_price_type"], "index")
             self.assertEqual(restored["leverage"], 5)
             self.assertEqual(restored["max_loss_pct"], 0.75)
             self.assertEqual(
@@ -87,6 +111,7 @@ class DashboardSettingsTests(unittest.TestCase):
                             "liquidity_bins": 13,
                             "liquidity_width_pct": 99,
                             "trade_side": "flat",
+                            "portfolio_chart_mode": "nonsense",
                             "leverage": 0.5,
                         }
                     }
@@ -113,6 +138,10 @@ class DashboardSettingsTests(unittest.TestCase):
             self.assertEqual(
                 restored["trade_side"],
                 defaults["trade_side"],
+            )
+            self.assertEqual(
+                restored["portfolio_chart_mode"],
+                defaults["portfolio_chart_mode"],
             )
             self.assertEqual(
                 restored["leverage"],

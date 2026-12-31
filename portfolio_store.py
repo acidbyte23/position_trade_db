@@ -104,6 +104,10 @@ class PortfolioSnapshotStore:
         with self._lock:
             return copy.deepcopy(self._snapshots)
 
+    def timestamps(self) -> list[str]:
+        with self._lock:
+            return [item["timestamp"] for item in self._snapshots]
+
     def append(
         self,
         summary: dict[str, Any],
@@ -149,6 +153,21 @@ class PortfolioSnapshotStore:
             self._snapshots = self._snapshots[-self.maximum_points :]
             self._save_locked()
             return True
+
+    def delete_from(self, timestamp: str) -> int:
+        """Delete portfolio samples at or after a timestamp."""
+        threshold = _parse_time(timestamp)
+        with self._lock:
+            original_count = len(self._snapshots)
+            self._snapshots = [
+                item
+                for item in self._snapshots
+                if _parse_time(item["timestamp"]) < threshold
+            ]
+            removed = original_count - len(self._snapshots)
+            if removed:
+                self._save_locked()
+            return removed
 
     def clear(self) -> None:
         with self._lock:

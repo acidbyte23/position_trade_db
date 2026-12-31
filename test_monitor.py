@@ -5,7 +5,12 @@ from decimal import Decimal
 from pathlib import Path
 
 from market_data import Candle
-from monitor import TradeMonitor, candle_exit
+from monitor import (
+    TradeMonitor,
+    candle_exit,
+    limit_order_touched,
+    market_limit_touched,
+)
 from trade_manager import TradeDatabase
 
 
@@ -55,6 +60,109 @@ class FakeHistoricalMarket:
 
 
 class MonitorTests(unittest.TestCase):
+    def test_limit_touch_is_direction_aware(self):
+        candle = candle_at(1_700_000_000_000, low="99", high="111")
+        self.assertTrue(limit_order_touched(
+            {"side": "long", "entry_price": "100"}, candle
+        ))
+        self.assertTrue(limit_order_touched(
+            {"side": "short", "entry_price": "110"}, candle
+        ))
+        self.assertFalse(limit_order_touched(
+            {"side": "long", "entry_price": "98"}, candle
+        ))
+        self.assertTrue(market_limit_touched(
+            {"side": "long", "entry_price": "100"}, Decimal("99")
+        ))
+        self.assertTrue(market_limit_touched(
+            {"side": "short", "entry_price": "110"}, Decimal("111")
+        ))
+
+    def test_monitor_fills_first_touched_limit_candle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = TradeDatabase(Path(temp) / "db.json", initial_capital="10000")
+            placed = datetime(2020, 1, 1, tzinfo=timezone.utc)
+            order = db.open_trade(
+                symbol="BTCUSDT",
+                side="long",
+                order_type="limit",
+                entry_price="95",
+                stop_loss="90",
+                take_profit="105",
+                max_loss_pct="1",
+                leverage="10",
+            )
+            db._state["trades"][0]["opened_at"] = placed.isoformat()
+            db._state["trades"][0]["order_placed_at"] = placed.isoformat()
+            db._save()
+            base = int(placed.timestamp() * 1000)
+            candles = [
+                candle_at(base + 60_000, low="96", high="101"),
+                candle_at(base + 120_000, low="94", high="101"),
+            ]
+            monitor = TradeMonitor(
+                db,
+                FakeHistoricalMarket(candles),
+                logger=lambda _: None,
+            )
+            closed = monitor.check_once(now_ms=candles[-1].close_time_ms)
+            self.assertEqual(closed, [])
+            self.assertEqual(len(monitor.last_filled), 1)
+            filled = db.get_trade(order["id"])
+            self.assertEqual(filled["status"], "open")
+            self.assertEqual(filled["entry_price"], "95")
+            self.assertEqual(filled["filled_at"], candles[1].close_time_iso)
+            self.assertEqual(
+                filled["last_monitored_candle_close_time_ms"],
+                candles[1].close_time_ms,
+            )
+
+    def test_monitor_fills_legacy_limit_without_quantity_audit_fields(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = TradeDatabase(Path(temp) / "db.json", initial_capital="10000")
+            placed = datetime(2020, 1, 1, tzinfo=timezone.utc)
+            order = db.open_trade(
+                symbol="SOLUSDT",
+                side="long",
+                order_type="limit",
+                entry_price="95",
+                stop_loss="90",
+                take_profit="105",
+                max_loss_pct="1",
+                leverage="10",
+            )
+            stored = db._state["trades"][0]
+            stored["opened_at"] = placed.isoformat()
+            stored["order_placed_at"] = placed.isoformat()
+            expected_quantity = stored["quantity"]
+            stored.pop("requested_quantity")
+            stored.pop("original_quantity")
+            stored.pop("filled_quantity")
+            stored.pop("remaining_quantity")
+            db._save()
+
+            candle = candle_at(
+                int(placed.timestamp() * 1000) + 60_000,
+                low="94",
+                high="101",
+            )
+            messages = []
+            monitor = TradeMonitor(
+                db,
+                FakeHistoricalMarket([candle]),
+                logger=messages.append,
+            )
+
+            monitor.check_once(now_ms=candle.close_time_ms)
+
+            filled = db.get_trade(order["id"])
+            self.assertEqual(filled["status"], "open")
+            self.assertEqual(filled["requested_quantity"], expected_quantity)
+            self.assertEqual(filled["original_quantity"], expected_quantity)
+            self.assertEqual(filled["filled_quantity"], expected_quantity)
+            self.assertEqual(filled["remaining_quantity"], "0")
+            self.assertFalse(any("monitor error" in item for item in messages))
+
     def test_long_stop(self):
         trade = {
             "side": "long",

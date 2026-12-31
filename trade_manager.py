@@ -12,7 +12,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 Side = Literal["long", "short"]
-TradeStatus = Literal["open", "closed"]
+TradeStatus = Literal[
+    "pending", "open", "closed", "cancelled", "rejected"
+]
+OrderType = Literal["market", "limit", "post_only", "ioc", "fok"]
 
 
 class TradeDatabaseError(Exception):
@@ -27,12 +30,27 @@ class TradeAlreadyClosedError(TradeDatabaseError):
     """Raised when an already-closed trade is closed again."""
 
 
+class TradeNotPendingError(TradeDatabaseError):
+    """Raised when a non-pending trade is filled as a limit order."""
+
+
 class InsufficientRiskCapitalError(TradeDatabaseError):
     """Raised when open-trade stop risk consumes all available capital."""
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _parse_utc_datetime(value: Any, name: str = "timestamp") -> datetime:
+    """Parse an ISO-8601 value and normalize it to timezone-aware UTC."""
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be an ISO-8601 datetime.") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def _decimal(value: Any, name: str) -> Decimal:
@@ -72,6 +90,24 @@ def _normalize_side(side: str) -> Side:
     if normalized not in {"long", "short"}:
         raise ValueError("side must be 'long' or 'short'.")
     return normalized  # type: ignore[return-value]
+
+
+def _normalize_order_type(order_type: str) -> OrderType:
+    normalized = str(order_type).strip().lower()
+    if normalized not in {"market", "limit", "post_only", "ioc", "fok"}:
+        raise ValueError(
+            "order_type must be market, limit, post_only, ioc, or fok."
+        )
+    return normalized  # type: ignore[return-value]
+
+
+def _normalize_choice(value: str, name: str, allowed: set[str]) -> str:
+    normalized = str(value or "").strip().lower()
+    if normalized not in allowed:
+        raise ValueError(
+            f"{name} must be one of: {', '.join(sorted(allowed))}."
+        )
+    return normalized
 
 
 def _round_down_to_step(value: Decimal, step: Decimal) -> Decimal:
@@ -227,7 +263,7 @@ class TradeDatabase:
             (
                 _decimal(trade["risk_amount"], "risk_amount")
                 for trade in self._state["trades"]
-                if trade.get("status") == "open"
+                if trade.get("status") in {"pending", "open"}
             ),
             Decimal("0"),
         )
@@ -255,6 +291,83 @@ class TradeDatabase:
                 item.get("id") or "",
             ),
         )
+
+    def _rebuild_account_from_ledger(self) -> None:
+        """Recalculate account totals and stored running balances."""
+        account = self._state["account"]
+        running_capital = _decimal(
+            account["initial_capital"],
+            "initial_capital",
+        )
+        realized_pnl = Decimal("0")
+
+        events: list[tuple[str, str, str, dict[str, Any]]] = []
+        for transaction in self._state.get(
+            "capital_transactions",
+            [],
+        ):
+            events.append(
+                (
+                    str(transaction.get("timestamp") or ""),
+                    str(transaction.get("id") or ""),
+                    "capital",
+                    transaction,
+                )
+            )
+        for trade in self._state["trades"]:
+            if trade.get("status") != "closed":
+                continue
+            events.append(
+                (
+                    str(
+                        trade.get("closed_at")
+                        or trade.get("opened_at")
+                        or self._state.get("created_at")
+                        or ""
+                    ),
+                    str(trade.get("id") or ""),
+                    "trade",
+                    trade,
+                )
+            )
+
+        for _timestamp, _event_id, event_type, item in sorted(events):
+            before = running_capital
+            if event_type == "capital":
+                delta = _decimal(
+                    item["signed_amount"],
+                    "signed_amount",
+                )
+            else:
+                delta = _decimal(item.get("net_pnl", "0"), "net_pnl")
+                realized_pnl += delta
+
+            after = before + delta
+            if after <= 0:
+                raise ValueError(
+                    "This deletion would make the account capital zero or "
+                    "negative in the remaining account history."
+                )
+
+            if event_type == "capital":
+                item["realized_capital_before"] = _decimal_string(before)
+                item["realized_capital_after"] = _decimal_string(after)
+            else:
+                item["realized_capital_after_close"] = (
+                    _decimal_string(after)
+                )
+            running_capital = after
+
+        open_stop_risk = self._open_stop_risk_decimal()
+        if running_capital - open_stop_risk <= 0:
+            raise InsufficientRiskCapitalError(
+                "This deletion would consume capital reserved for "
+                "open-trade stop risk."
+            )
+
+        account["realized_capital"] = _decimal_string(running_capital)
+        account["realized_pnl"] = _decimal_string(realized_pnl)
+
 
     def _portfolio_events(self) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
@@ -339,6 +452,8 @@ class TradeDatabase:
         leverage: Any | None = None,
         max_leverage: Any | None = None,
         take_profit: Any | None = None,
+        sizing_capital_override: Any | None = None,
+        capital_source: str = "paper",
     ) -> dict[str, Any]:
         """
         Calculate a stop-risk-sized position using a selected leverage.
@@ -393,9 +508,24 @@ class TradeDatabase:
             if selected_leverage < Decimal("1"):
                 raise ValueError("leverage must be at least 1.")
 
-            realized_capital = self._realized_capital_decimal()
-            open_stop_risk = self._open_stop_risk_decimal()
-            sizing_capital = realized_capital - open_stop_risk
+            if sizing_capital_override is None:
+                realized_capital = self._realized_capital_decimal()
+                open_stop_risk = self._open_stop_risk_decimal()
+                sizing_capital = realized_capital - open_stop_risk
+                normalized_capital_source = "paper"
+            else:
+                # An exchange's available equity already reflects its held
+                # margin and open-order reservations. Do not subtract the
+                # unrelated virtual ledger's stop risk from that balance.
+                sizing_capital = _positive_decimal(
+                    sizing_capital_override,
+                    "sizing_capital_override",
+                )
+                realized_capital = sizing_capital
+                open_stop_risk = Decimal("0")
+                normalized_capital_source = str(
+                    capital_source or "external"
+                ).strip().lower()
 
             if sizing_capital <= 0:
                 raise InsufficientRiskCapitalError(
@@ -495,6 +625,7 @@ class TradeDatabase:
 
             return {
                 "side": normalized_side,
+                "capital_source": normalized_capital_source,
                 "realized_capital": _decimal_string(realized_capital),
                 "existing_open_stop_risk": _decimal_string(open_stop_risk),
                 "sizing_capital": _decimal_string(sizing_capital),
@@ -573,13 +704,47 @@ class TradeDatabase:
         take_profit: Any | None = None,
         notes: str | None = None,
         metadata: dict[str, Any] | None = None,
+        order_type: str = "market",
+        current_market_price: Any | None = None,
+        margin_mode: str = "cross",
+        position_mode: str = "net_mode",
+        reduce_only: bool = False,
+        tp_trigger_price_type: str = "last",
+        sl_trigger_price_type: str = "last",
+        execution_mode: str = "paper",
     ) -> dict[str, Any]:
-        """Calculate and persist a new open trade."""
+        """Persist a market position or a risk-reserved limit order."""
         with self._lock:
             symbol_normalized = symbol.strip().upper()
             if not symbol_normalized:
                 raise ValueError("symbol cannot be empty.")
 
+            order_type_normalized = _normalize_order_type(order_type)
+            execution_mode_normalized = _normalize_choice(
+                execution_mode,
+                "execution_mode",
+                {"paper"},
+            )
+            margin_mode_normalized = _normalize_choice(
+                margin_mode,
+                "margin_mode",
+                {"cross", "isolated"},
+            )
+            position_mode_normalized = _normalize_choice(
+                position_mode,
+                "position_mode",
+                {"net_mode", "long_short_mode"},
+            )
+            tp_trigger_type = _normalize_choice(
+                tp_trigger_price_type,
+                "tp_trigger_price_type",
+                {"last", "mark", "index"},
+            )
+            sl_trigger_type = _normalize_choice(
+                sl_trigger_price_type,
+                "sl_trigger_price_type",
+                {"last", "mark", "index"},
+            )
             tp_decimal = None
             if take_profit is not None:
                 tp_decimal = _positive_decimal(take_profit, "take_profit")
@@ -608,11 +773,108 @@ class TradeDatabase:
                     f"{calculation['minimum_leverage_required']}x leverage."
                 )
 
+            placed_at = _utc_now()
+            is_market = order_type_normalized == "market"
+            entry_decimal = _positive_decimal(
+                calculation["entry_price"],
+                "entry_price",
+            )
+            market_price_decimal = (
+                _positive_decimal(
+                    current_market_price,
+                    "current_market_price",
+                )
+                if current_market_price is not None
+                else None
+            )
+            side_normalized = calculation["side"]
+            marketable = bool(
+                market_price_decimal is not None
+                and (
+                    market_price_decimal <= entry_decimal
+                    if side_normalized == "long"
+                    else market_price_decimal >= entry_decimal
+                )
+            )
+
+            if is_market:
+                initial_status = "open"
+            elif order_type_normalized == "post_only" and marketable:
+                initial_status = "rejected"
+            elif order_type_normalized in {"ioc", "fok"}:
+                initial_status = "open" if marketable else "cancelled"
+            elif marketable:
+                initial_status = "open"
+            else:
+                initial_status = "pending"
+
+            immediately_filled = initial_status == "open"
+            cancelled = initial_status == "cancelled"
+            rejected = initial_status == "rejected"
+            position_side = (
+                "net"
+                if position_mode_normalized == "net_mode"
+                else side_normalized
+            )
+            requested_quantity = calculation["quantity"]
             trade = {
                 "id": str(uuid.uuid4()),
                 "symbol": symbol_normalized,
                 "side": calculation["side"],
-                "status": "open",
+                "status": initial_status,
+                "order_type": order_type_normalized,
+                "execution_mode": execution_mode_normalized,
+                "limit_price": (
+                    None
+                    if is_market
+                    else calculation["entry_price"]
+                ),
+                "client_order_id": uuid.uuid4().hex[:32],
+                "exchange_order_id": None,
+                "margin_mode": margin_mode_normalized,
+                "position_mode": position_mode_normalized,
+                "position_side": position_side,
+                "reduce_only": bool(reduce_only),
+                "tp_trigger_price_type": tp_trigger_type,
+                "sl_trigger_price_type": sl_trigger_type,
+                "order_placed_at": placed_at,
+                "filled_at": placed_at if immediately_filled else None,
+                "fill_source": (
+                    "immediate_market"
+                    if is_market
+                    else "immediate_marketable_order"
+                    if immediately_filled
+                    else None
+                ),
+                "fill_candle_open_time": None,
+                "fill_candle_close_time": None,
+                "requested_quantity": requested_quantity,
+                "original_quantity": requested_quantity,
+                "filled_quantity": (
+                    requested_quantity if immediately_filled else "0"
+                ),
+                "remaining_quantity": (
+                    requested_quantity
+                    if initial_status == "pending"
+                    else "0"
+                ),
+                "average_fill_price": (
+                    calculation["entry_price"]
+                    if immediately_filled
+                    else None
+                ),
+                "cancelled_at": placed_at if cancelled else None,
+                "cancel_reason": (
+                    f"{order_type_normalized}_not_immediately_fillable"
+                    if cancelled
+                    else None
+                ),
+                "rejected_at": placed_at if rejected else None,
+                "rejection_reason": (
+                    "post_only_would_take_liquidity"
+                    if rejected
+                    else None
+                ),
                 "entry_price": calculation["entry_price"],
                 "stop_loss": calculation["stop_loss"],
                 "take_profit": (_decimal_string(tp_decimal) if tp_decimal is not None else None),
@@ -669,7 +931,9 @@ class TradeDatabase:
                 "capital_after_all_stops": calculation[
                     "capital_after_all_stops"
                 ],
-                "opened_at": _utc_now(),
+                # MariaDB requires opened_at. For a pending order this holds
+                # the placement timestamp and is replaced by the fill time.
+                "opened_at": placed_at,
                 "exit_price": None,
                 "gross_pnl": None,
                 "fees": "0",
@@ -688,6 +952,97 @@ class TradeDatabase:
             }
 
             self._state["trades"].append(trade)
+            self._save()
+            return copy.deepcopy(trade)
+
+    def fill_limit_order(
+        self,
+        trade_id: str,
+        *,
+        filled_at: str | None = None,
+        fill_source: str = "automatic_1m",
+        fill_candle_open_time: str | None = None,
+        fill_candle_close_time: str | None = None,
+        monitor_checkpoint_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Activate a pending limit order at its configured limit price."""
+        with self._lock:
+            trade = self._find_trade_mutable(trade_id)
+            if trade.get("status") != "pending":
+                raise TradeNotPendingError(
+                    f"Trade {trade_id} is not a pending limit order."
+                )
+            if trade.get("order_type") not in {
+                "limit", "post_only"
+            }:
+                raise TradeNotPendingError(
+                    f"Trade {trade_id} is not a fillable pending order."
+                )
+
+            actual_filled_at = filled_at or _utc_now()
+            normalized = _parse_utc_datetime(
+                actual_filled_at,
+                "filled_at",
+            ).isoformat()
+            # Orders persisted before the exchange-ready quantity fields were
+            # introduced only contain ``quantity``. Treat that value as the
+            # original/requested amount and backfill the newer audit fields
+            # when the legacy order fills.
+            requested_quantity = _decimal_string(
+                _positive_decimal(
+                    trade.get("requested_quantity")
+                    or trade.get("original_quantity")
+                    or trade.get("quantity"),
+                    "requested_quantity",
+                )
+            )
+            trade.update(
+                {
+                    "status": "open",
+                    "opened_at": normalized,
+                    "filled_at": normalized,
+                    "fill_source": str(fill_source),
+                    "fill_candle_open_time": fill_candle_open_time,
+                    "fill_candle_close_time": fill_candle_close_time,
+                    "last_monitored_candle_close_time_ms": (
+                        int(monitor_checkpoint_ms)
+                        if monitor_checkpoint_ms is not None
+                        else None
+                    ),
+                    "last_monitor_check_at": _utc_now(),
+                    "requested_quantity": requested_quantity,
+                    "original_quantity": requested_quantity,
+                    "filled_quantity": requested_quantity,
+                    "remaining_quantity": "0",
+                    "average_fill_price": trade["entry_price"],
+                }
+            )
+            self._save()
+            return copy.deepcopy(trade)
+
+    def cancel_pending_order(
+        self,
+        trade_id: str,
+        *,
+        reason: str = "user_cancelled",
+    ) -> dict[str, Any]:
+        """Cancel a pending virtual order while preserving its audit row."""
+        with self._lock:
+            trade = self._find_trade_mutable(trade_id)
+            if trade.get("status") != "pending":
+                raise TradeDatabaseError(
+                    "Only a pending order can be cancelled."
+                )
+            now = _utc_now()
+            trade.update(
+                {
+                    "status": "cancelled",
+                    "cancelled_at": now,
+                    "cancel_reason": str(reason or "user_cancelled"),
+                    "remaining_quantity": "0",
+                    "last_monitor_check_at": now,
+                }
+            )
             self._save()
             return copy.deepcopy(trade)
 
@@ -996,6 +1351,10 @@ class TradeDatabase:
                 raise TradeAlreadyClosedError(
                     f"Trade {trade_id} is already closed."
                 )
+            if trade["status"] != "open":
+                raise TradeDatabaseError(
+                    "A pending limit order must fill before it can close."
+                )
 
             exit_decimal = _positive_decimal(exit_price, "exit_price")
             fees_decimal = _non_negative_decimal(fees, "fees")
@@ -1073,6 +1432,26 @@ class TradeDatabase:
             return copy.deepcopy(trade)
 
 
+    def delete_trade(self, trade_id: str) -> dict[str, Any]:
+        """Permanently delete an open or closed trade."""
+        with self._lock:
+            backup = copy.deepcopy(self._state)
+            trade = self._find_trade_mutable(trade_id)
+            deleted = copy.deepcopy(trade)
+            try:
+                self._state["trades"] = [
+                    item
+                    for item in self._state["trades"]
+                    if item.get("id") != trade_id
+                ]
+                self._rebuild_account_from_ledger()
+                self._save()
+            except Exception:
+                self._state = backup
+                raise
+            return deleted
+
+
     def update_trade_monitor_checkpoint(
         self,
         trade_id: str,
@@ -1086,7 +1465,7 @@ class TradeDatabase:
         """
         with self._lock:
             trade = self._find_trade_mutable(trade_id)
-            if trade.get("status") != "open":
+            if trade.get("status") not in {"pending", "open"}:
                 return copy.deepcopy(trade)
 
             checkpoint = int(candle_close_time_ms)
@@ -1177,6 +1556,76 @@ class TradeDatabase:
                 self._capital_transactions_sorted()
             )
 
+    def list_capital_ledger(self) -> list[dict[str, Any]]:
+        """Return initial capital first, followed by cash-flow entries."""
+        with self._lock:
+            initial = self._state["account"]["initial_capital"]
+            initial_row = {
+                "id": "initial-capital",
+                "timestamp": self._state.get("created_at") or "",
+                "kind": "initial",
+                "amount": initial,
+                "signed_amount": initial,
+                "note": "Account starting balance",
+                "label": "Initial capital",
+                "realized_capital_before": "0",
+                "realized_capital_after": initial,
+                "deletable": False,
+            }
+            transactions = copy.deepcopy(
+                self._capital_transactions_sorted()
+            )
+            for transaction in transactions:
+                transaction["deletable"] = True
+            return [initial_row, *transactions]
+
+    def get_capital_transaction(
+        self,
+        transaction_id: str,
+    ) -> dict[str, Any]:
+        with self._lock:
+            for transaction in self._state.get(
+                "capital_transactions",
+                [],
+            ):
+                if transaction.get("id") == transaction_id:
+                    return copy.deepcopy(transaction)
+        raise TradeDatabaseError(
+            f"Capital transaction not found: {transaction_id}"
+        )
+
+    def delete_capital_transaction(
+        self,
+        transaction_id: str,
+    ) -> dict[str, Any]:
+        """Delete a deposit/withdrawal and rebuild account balances."""
+        with self._lock:
+            backup = copy.deepcopy(self._state)
+            deleted: dict[str, Any] | None = None
+            remaining: list[dict[str, Any]] = []
+            for transaction in self._state.get(
+                "capital_transactions",
+                [],
+            ):
+                if transaction.get("id") == transaction_id:
+                    deleted = copy.deepcopy(transaction)
+                else:
+                    remaining.append(transaction)
+            if deleted is None:
+                raise TradeDatabaseError(
+                    "Capital transaction not found: "
+                    f"{transaction_id}"
+                )
+
+            try:
+                self._state["capital_transactions"] = remaining
+                self._rebuild_account_from_ledger()
+                self._save()
+            except Exception:
+                self._state = backup
+                raise
+            return deleted
+
     def get_trade(self, trade_id: str) -> dict[str, Any]:
         with self._lock:
             return copy.deepcopy(self._find_trade_mutable(trade_id))
@@ -1186,8 +1635,13 @@ class TradeDatabase:
         status: TradeStatus | None = None,
     ) -> list[dict[str, Any]]:
         with self._lock:
-            if status is not None and status not in {"open", "closed"}:
-                raise ValueError("status must be 'open', 'closed', or None.")
+            if status is not None and status not in {
+                "pending", "open", "closed", "cancelled", "rejected"
+            }:
+                raise ValueError(
+                    "status must be pending, open, closed, cancelled, "
+                    "rejected, or None."
+                )
 
             trades = self._state["trades"]
             if status is not None:
@@ -1264,41 +1718,81 @@ class TradeDatabase:
 
             return copy.deepcopy(points)
 
-    def mark_to_market(
+    def mark_to_market_at(
         self,
+        timestamp: Any,
         prices: dict[str, Any],
     ) -> dict[str, Any]:
-        """
-        Calculate live unrealized PnL and equity from supplied mark prices.
+        """Calculate portfolio equity exactly as it existed at ``timestamp``.
 
-        Missing symbols are reported instead of raising so one unavailable
-        market cannot break the full portfolio display.
+        Closed trades are considered open before their historical ``closed_at``
+        value. Capital transactions and realized PnL are applied only when
+        their event timestamp is at or before the requested instant. This makes
+        the same domain calculation usable by both the live dashboard and the
+        offline candle backfill service.
         """
+        as_of = _parse_utc_datetime(timestamp)
+        normalized_prices = {
+            str(symbol).strip().upper(): _positive_decimal(
+                price,
+                f"price[{symbol}]",
+            )
+            for symbol, price in prices.items()
+        }
+
         with self._lock:
-            normalized_prices = {
-                str(symbol).strip().upper(): _positive_decimal(
-                    price,
-                    f"price[{symbol}]",
-                )
-                for symbol, price in prices.items()
-            }
             account = self._state["account"]
             initial_capital = _decimal(
                 account["initial_capital"],
                 "initial_capital",
             )
-            realized_capital = self._realized_capital_decimal()
+            realized_capital = initial_capital
+            realized_factor = Decimal("1")
+            net_cash_flow = Decimal("0")
+
+            for event in self._portfolio_events():
+                event_time = _parse_utc_datetime(
+                    event["timestamp"],
+                    "portfolio event timestamp",
+                )
+                if event_time > as_of:
+                    break
+                if event["event_type"] == "capital":
+                    realized_capital += event["signed_amount"]
+                    net_cash_flow += event["signed_amount"]
+                    continue
+
+                before = realized_capital
+                realized_capital += event["net_pnl"]
+                if before > 0:
+                    realized_factor *= realized_capital / before
+
+            active_trades: list[dict[str, Any]] = []
+            for trade in self._state["trades"]:
+                if trade.get("status") in {
+                    "pending", "cancelled", "rejected"
+                }:
+                    continue
+                opened_at = _parse_utc_datetime(
+                    trade["opened_at"],
+                    "trade opened_at",
+                )
+                if opened_at > as_of:
+                    continue
+                closed_raw = trade.get("closed_at")
+                if closed_raw not in (None, ""):
+                    closed_at = _parse_utc_datetime(
+                        closed_raw,
+                        "trade closed_at",
+                    )
+                    if closed_at <= as_of:
+                        continue
+                active_trades.append(trade)
+
             total_unrealized = Decimal("0")
             missing_symbols: set[str] = set()
             trade_marks: list[dict[str, Any]] = []
-
-            open_trades = [
-                trade
-                for trade in self._state["trades"]
-                if trade.get("status") == "open"
-            ]
-
-            for trade in open_trades:
+            for trade in active_trades:
                 symbol = str(trade["symbol"]).upper()
                 mark = normalized_prices.get(symbol)
                 if mark is None:
@@ -1349,7 +1843,6 @@ class TradeDatabase:
                 )
 
             live_equity = realized_capital + total_unrealized
-            realized_factor = self._realized_return_factor()
             realized_yield_pct = (
                 realized_factor - Decimal("1")
             ) * Decimal("100")
@@ -1361,30 +1854,17 @@ class TradeDatabase:
             ) * Decimal("100")
 
             return {
+                "timestamp": as_of.isoformat(timespec="seconds"),
                 "initial_capital": _decimal_string(initial_capital),
                 "realized_capital": _decimal_string(realized_capital),
-                "net_cash_flow": _decimal_string(
-                    sum(
-                        (
-                            _decimal(
-                                item["signed_amount"],
-                                "signed_amount",
-                            )
-                            for item in self._state.get(
-                                "capital_transactions",
-                                [],
-                            )
-                        ),
-                        Decimal("0"),
-                    )
-                ),
+                "net_cash_flow": _decimal_string(net_cash_flow),
                 "realized_yield_pct": _decimal_string(
                     realized_yield_pct
                 ),
                 "unrealized_pnl": _decimal_string(total_unrealized),
                 "live_equity": _decimal_string(live_equity),
                 "live_yield_pct": _decimal_string(live_yield_pct),
-                "open_trade_count": len(open_trades),
+                "open_trade_count": len(active_trades),
                 "priced_trade_count": sum(
                     mark["mark_price"] is not None
                     for mark in trade_marks
@@ -1392,6 +1872,13 @@ class TradeDatabase:
                 "missing_symbols": sorted(missing_symbols),
                 "trades": copy.deepcopy(trade_marks),
             }
+
+    def mark_to_market(
+        self,
+        prices: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Calculate current unrealized PnL using the historical-safe model."""
+        return self.mark_to_market_at(_utc_now(), prices)
 
     def account_summary(self) -> dict[str, Any]:
         with self._lock:
@@ -1417,6 +1904,11 @@ class TradeDatabase:
                 trade
                 for trade in self._state["trades"]
                 if trade.get("status") == "closed"
+            ]
+            pending_trades = [
+                trade
+                for trade in self._state["trades"]
+                if trade.get("status") == "pending"
             ]
 
             realized_return_pct = (
@@ -1464,6 +1956,7 @@ class TradeDatabase:
                     realized_return_pct
                 ),
                 "open_trade_count": len(open_trades),
+                "pending_order_count": len(pending_trades),
                 "closed_trade_count": len(closed_trades),
                 "open_stop_risk": _decimal_string(open_stop_risk),
                 "open_stop_risk_pct_of_realized_capital": (

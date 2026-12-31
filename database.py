@@ -195,6 +195,135 @@ Index(
     portfolio_snapshots.c.timestamp,
 )
 
+price_alerts = Table(
+    "price_alerts",
+    metadata,
+    Column("id", String(64), primary_key=True),
+    Column(
+        "user_id",
+        String(64),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("symbol", String(32), nullable=False),
+    Column("direction", String(8), nullable=False),
+    Column(
+        "target_price",
+        Numeric(DECIMAL_PRECISION, DECIMAL_SCALE),
+        nullable=False,
+    ),
+    Column(
+        "created_price",
+        Numeric(DECIMAL_PRECISION, DECIMAL_SCALE),
+        nullable=False,
+    ),
+    Column("note", String(255)),
+    Column("status", String(16), nullable=False),
+    Column("created_at", String(40), nullable=False),
+    Column("updated_at", String(40), nullable=False),
+    Column("triggered_at", String(40)),
+    Column(
+        "triggered_price",
+        Numeric(DECIMAL_PRECISION, DECIMAL_SCALE),
+    ),
+    Column("trigger_source", String(32)),
+    Column("delivered_at", String(40)),
+    Column("attempts", Integer, nullable=False, default=0),
+    Column("last_error", Text),
+)
+Index(
+    "idx_price_alerts_user_status",
+    price_alerts.c.user_id,
+    price_alerts.c.status,
+)
+Index(
+    "idx_price_alerts_symbol_status",
+    price_alerts.c.symbol,
+    price_alerts.c.status,
+)
+
+exchange_connections = Table(
+    "exchange_connections",
+    metadata,
+    Column("id", String(64), primary_key=True),
+    Column(
+        "user_id",
+        String(64),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("exchange", String(32), nullable=False),
+    Column("environment", String(16), nullable=False),
+    Column("api_key_ciphertext", Text, nullable=False),
+    Column("api_secret_ciphertext", Text, nullable=False),
+    Column("passphrase_ciphertext", Text, nullable=False),
+    Column("api_key_hint", String(16), nullable=False),
+    Column("permissions", JSON, nullable=False),
+    Column("trading_enabled", Boolean, nullable=False, default=False),
+    Column("created_at", String(40), nullable=False),
+    Column("updated_at", String(40), nullable=False),
+    Column("last_verified_at", String(40)),
+    UniqueConstraint(
+        "user_id",
+        "exchange",
+        "environment",
+        name="uq_exchange_connection_user_venue_env",
+    ),
+)
+Index(
+    "idx_exchange_connections_user",
+    exchange_connections.c.user_id,
+)
+
+
+exchange_orders = Table(
+    "exchange_orders",
+    metadata,
+    Column("id", String(64), primary_key=True),
+    Column(
+        "user_id",
+        String(64),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("exchange", String(32), nullable=False),
+    Column("environment", String(16), nullable=False),
+    Column("client_order_id", String(32), nullable=False),
+    Column("exchange_order_id", String(64)),
+    Column("symbol", String(32), nullable=False),
+    Column("inst_id", String(32), nullable=False),
+    Column("trade_side", String(8), nullable=False),
+    Column("order_side", String(8), nullable=False),
+    Column("position_side", String(16), nullable=False),
+    Column("margin_mode", String(16), nullable=False),
+    Column("order_type", String(16), nullable=False),
+    Column("reduce_only", Boolean, nullable=False, default=False),
+    Column("base_quantity", Numeric(DECIMAL_PRECISION, DECIMAL_SCALE), nullable=False),
+    Column("contracts", Numeric(DECIMAL_PRECISION, DECIMAL_SCALE), nullable=False),
+    Column("price", Numeric(DECIMAL_PRECISION, DECIMAL_SCALE)),
+    Column("stop_loss", Numeric(DECIMAL_PRECISION, DECIMAL_SCALE)),
+    Column("take_profit", Numeric(DECIMAL_PRECISION, DECIMAL_SCALE)),
+    Column("leverage", Numeric(DECIMAL_PRECISION, DECIMAL_SCALE), nullable=False),
+    Column("status", String(24), nullable=False),
+    Column("submitted_at", String(40)),
+    Column("updated_at", String(40), nullable=False),
+    Column("raw_response", JSON),
+    Column("last_error", Text),
+    UniqueConstraint(
+        "user_id", "exchange", "environment", "client_order_id",
+        name="uq_exchange_orders_client_id",
+    ),
+)
+Index(
+    "idx_exchange_orders_user_status",
+    exchange_orders.c.user_id,
+    exchange_orders.c.status,
+)
+Index(
+    "idx_exchange_orders_exchange_id",
+    exchange_orders.c.exchange_order_id,
+)
+
 telegram_connections = Table(
     "telegram_connections",
     metadata,
@@ -289,6 +418,40 @@ Index(
     telegram_notification_outbox.c.created_at,
 )
 
+telegram_exchange_outbox = Table(
+    "telegram_exchange_outbox",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column(
+        "user_id",
+        String(64),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("exchange", String(32), nullable=False),
+    Column("environment", String(16), nullable=False),
+    Column("exchange_event_id", String(128), nullable=False),
+    Column("event_type", String(32), nullable=False),
+    Column("payload", JSON, nullable=False),
+    Column("created_at", String(40), nullable=False),
+    Column("sent_at", String(40)),
+    Column("attempts", Integer, nullable=False, default=0),
+    Column("last_error", Text),
+    UniqueConstraint(
+        "user_id",
+        "exchange",
+        "environment",
+        "exchange_event_id",
+        "event_type",
+        name="uq_telegram_exchange_event",
+    ),
+)
+Index(
+    "idx_telegram_exchange_outbox_pending",
+    telegram_exchange_outbox.c.sent_at,
+    telegram_exchange_outbox.c.created_at,
+)
+
 
 class DatabaseConfigurationError(RuntimeError):
     pass
@@ -361,10 +524,14 @@ class AppDatabase:
         "capital_transactions",
         "user_settings",
         "portfolio_snapshots",
+        "price_alerts",
+        "exchange_connections",
+        "exchange_orders",
         "telegram_connections",
         "telegram_link_tokens",
         "telegram_bot_state",
         "telegram_notification_outbox",
+        "telegram_exchange_outbox",
     }
 
     def __init__(self, engine: Engine) -> None:

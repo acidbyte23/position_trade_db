@@ -1,19 +1,30 @@
 import unittest
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 from auth_store import AuthStore
+from blofin_private import BloFinAccountSnapshot
 from database import AppDatabase
 from mariadb_stores import MariaDBTradeDatabase
+from price_alerts import PriceAlertStore
 from telegram_bot import (
+    classify_blofin_order_notification,
+    classify_blofin_tpsl_history_notification,
     BUTTON_ACCOUNT,
     BUTTON_DONATE,
     BUTTON_PORTFOLIO,
+    BUTTON_PRICE_ALERTS,
     BUTTON_TRADES,
     TelegramConfig,
     TelegramLinkError,
     TelegramStore,
     format_open_trade_messages,
+    format_limit_fill_notification,
+    format_blofin_exchange_notification,
+    format_blofin_portfolio_status,
+    format_blofin_position_messages,
     format_portfolio_status,
+    format_price_alert_notification,
     format_trade_notification,
     telegram_donation_buttons,
     telegram_linked_menu,
@@ -153,6 +164,113 @@ class TelegramStoreTests(unittest.TestCase):
         self.assertIn("BTCUSDT", message)
         self.assertIn("+10.00 USDT", message)
 
+    def test_limit_fill_is_enqueued_once_after_linking(self) -> None:
+        db = MariaDBTradeDatabase(
+            self.database,
+            self.user.id,
+            initial_capital="1000",
+        )
+        link = self.store.create_link_request(self.user.id)
+        self.store.consume_link_token(
+            link.token,
+            chat_id=1002,
+            telegram_user_id=1002,
+            telegram_username="limit_tester",
+            first_name="Limit",
+        )
+        order = db.open_trade(
+            symbol="BTCUSDT",
+            side="long",
+            order_type="limit",
+            entry_price="95",
+            stop_loss="90",
+            take_profit="105",
+            max_loss_pct="1",
+            leverage="10",
+        )
+        db.fill_limit_order(
+            order["id"],
+            filled_at=(
+                datetime.now(timezone.utc) + timedelta(seconds=1)
+            ).isoformat(timespec="seconds"),
+        )
+        self.assertEqual(
+            self.store.enqueue_missing_trade_notifications(),
+            1,
+        )
+        self.assertEqual(
+            self.store.enqueue_missing_trade_notifications(),
+            0,
+        )
+        pending = self.store.list_pending()
+        self.assertEqual(pending[0].event_type, "limit_filled")
+
+    def test_limit_fill_message_contains_order_details(self) -> None:
+        message = format_limit_fill_notification(
+            {
+                "id": "abcdef123456",
+                "symbol": "ETHUSDT",
+                "side": "short",
+                "entry_price": "3500",
+                "quantity": "0.2",
+                "stop_loss": "3600",
+                "take_profit": "3300",
+                "filled_at": "2026-07-19T12:01:00+00:00",
+            }
+        )
+        self.assertIn("LIMIT ORDER FILLED", message)
+        self.assertIn("ETHUSDT", message)
+        self.assertIn("3500", message)
+
+    def test_blofin_exchange_outbox_is_deduplicated(self) -> None:
+        self.assertTrue(
+            self.store.enqueue_exchange_notification(
+                user_id=self.user.id,
+                exchange="blofin",
+                environment="live",
+                exchange_event_id="order:123",
+                event_type="blofin_order_filled",
+                payload={"orderId": "123", "state": "filled"},
+            )
+        )
+        self.assertFalse(
+            self.store.enqueue_exchange_notification(
+                user_id=self.user.id,
+                exchange="blofin",
+                environment="live",
+                exchange_event_id="order:123",
+                event_type="blofin_order_filled",
+                payload={"orderId": "123", "state": "filled"},
+            )
+        )
+        pending = self.store.list_pending_exchange()
+        self.assertEqual(len(pending), 1)
+        self.store.mark_exchange_sent(pending[0].id)
+        self.assertEqual(self.store.list_pending_exchange(), [])
+
+
+    def test_price_alert_notification_formatter(self) -> None:
+        store = PriceAlertStore(self.database)
+        alert = store.create(
+            user_id=self.user.id,
+            symbol="SOLUSDT",
+            direction="below",
+            target_price="70",
+            current_price="75",
+            note="possible entry",
+        )
+        store.trigger_if_active(
+            alert_id=alert.id,
+            trigger_price="69.9",
+            trigger_source="live_price",
+        )
+        triggered = store.get(self.user.id, alert.id)
+        assert triggered is not None
+        message = format_price_alert_notification(triggered)
+        self.assertIn("PRICE ALERT HIT", message)
+        self.assertIn("SOLUSDT", message)
+        self.assertIn("possible entry", message)
+
 
 class TelegramConfigTests(unittest.TestCase):
     def test_disabled_without_credentials(self) -> None:
@@ -178,7 +296,11 @@ class TelegramMenuAndOnboardingTests(unittest.TestCase):
         }
         self.assertIn(BUTTON_PORTFOLIO, linked_text)
         self.assertIn(BUTTON_TRADES, linked_text)
+        self.assertIn(BUTTON_PRICE_ALERTS, linked_text)
         self.assertIn(BUTTON_DONATE, linked_text)
+        self.assertNotIn("🔔 Enable alerts", linked_text)
+        self.assertNotIn("🔕 Disable alerts", linked_text)
+        self.assertNotIn("🧪 Test alert", linked_text)
         unlinked_text = {
             button["text"]
             for row in telegram_unlinked_menu()["keyboard"]
@@ -286,6 +408,125 @@ class TelegramMenuAndOnboardingTests(unittest.TestCase):
         self.assertIn("OPEN TRADES (1)", messages[0])
         self.assertIn("BTCUSDT", messages[0])
         self.assertIn("+6.00 USDT", messages[0])
+
+    def test_blofin_portfolio_position_and_alert_formatters(self) -> None:
+        snapshot = BloFinAccountSnapshot(
+            environment="live",
+            currency="USDT",
+            total_equity=Decimal("1100"),
+            equity=Decimal("1095"),
+            cash_balance=Decimal("1000"),
+            available=Decimal("800"),
+            available_equity=Decimal("805"),
+            frozen=Decimal("100"),
+            order_frozen=Decimal("95"),
+            unrealized_pnl=Decimal("5"),
+            isolated_equity=Decimal("0"),
+            bonus=Decimal("0"),
+            exchange_timestamp_ms=1700000000000,
+            fetched_at="2026-07-19T00:00:00+00:00",
+        )
+        position = {
+            "instId": "SOL-USDT",
+            "positions": "2",
+            "positionSide": "long",
+            "averagePrice": "70",
+            "markPrice": "72",
+            "unrealizedPnl": "4",
+            "leverage": "3",
+        }
+        portfolio = format_blofin_portfolio_status(
+            snapshot,
+            [position],
+            [],
+        )
+        self.assertIn("BLOFIN PORTFOLIO STATUS", portfolio)
+        self.assertIn("1,100.00 USD", portfolio)
+        self.assertIn("Open positions: <b>1</b>", portfolio)
+        messages = format_blofin_position_messages([position])
+        self.assertIn("BLOFIN OPEN POSITIONS", messages[0])
+        self.assertIn("SOL-USDT", messages[0])
+        alert = format_blofin_exchange_notification(
+            "blofin_take_profit",
+            {
+                "tpslId": "tp1",
+                "instId": "SOL-USDT",
+                "type": "tp",
+                "state": "effective",
+                "actualSize": "2",
+                "tpTriggerPrice": "80",
+            },
+        )
+        self.assertIn("BLOFIN TAKE PROFIT TRIGGERED", alert)
+
+
+def test_blofin_profitable_short_stop_is_still_stop_loss(self) -> None:
+    event_type = classify_blofin_order_notification(
+        {
+            "orderId": "sl-close-1",
+            "instId": "BTC-USDT",
+            "state": "filled",
+            "orderCategory": "sl",
+            "reduceOnly": "true",
+            "positionSide": "net",
+            "side": "buy",
+            "averagePrice": "71000",
+            "filledSize": "1",
+            "pnl": "8.25",
+        }
+    )
+    self.assertEqual(event_type, "blofin_stop_loss")
+
+def test_blofin_tp_order_category_is_take_profit(self) -> None:
+    self.assertEqual(
+        classify_blofin_order_notification(
+            {
+                "orderId": "tp-close-1",
+                "state": "filled",
+                "orderCategory": "tp",
+                "reduceOnly": "true",
+                "pnl": "12",
+            }
+        ),
+        "blofin_take_profit",
+    )
+
+def test_normal_reduce_only_close_is_not_mislabeled(self) -> None:
+    self.assertIsNone(
+        classify_blofin_order_notification(
+            {
+                "orderId": "manual-close",
+                "state": "filled",
+                "orderCategory": "normal",
+                "reduceOnly": "true",
+            }
+        )
+    )
+
+def test_ambiguous_combined_tpsl_history_is_not_guessed(self) -> None:
+    self.assertIsNone(
+        classify_blofin_tpsl_history_notification(
+            {
+                "tpslId": "combined-1",
+                "state": "effective",
+                "tpTriggerPrice": "75000",
+                "slTriggerPrice": "70000",
+            }
+        )
+    )
+
+def test_single_sl_tpsl_history_remains_supported(self) -> None:
+    self.assertEqual(
+        classify_blofin_tpsl_history_notification(
+            {
+                "tpslId": "sl-only",
+                "state": "effective",
+                "slTriggerPrice": "70000",
+                "tpTriggerPrice": "",
+            }
+        ),
+        "blofin_stop_loss",
+    )
 
 
 if __name__ == "__main__":

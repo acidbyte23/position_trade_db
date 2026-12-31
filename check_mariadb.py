@@ -6,7 +6,10 @@ from database import (
     AppDatabase,
     accounts,
     capital_transactions,
+    exchange_connections,
+    exchange_orders,
     portfolio_snapshots,
+    price_alerts,
     telegram_connections,
     telegram_notification_outbox,
     trades,
@@ -35,6 +38,18 @@ def main() -> None:
         print(
             "Portfolio snapshots: "
             f"{count(connection, portfolio_snapshots)}"
+        )
+        print(
+            "Price alerts: "
+            f"{count(connection, price_alerts)}"
+        )
+        print(
+            "Encrypted exchange connections: "
+            f"{count(connection, exchange_connections)}"
+        )
+        print(
+            "Exchange order audit rows: "
+            f"{count(connection, exchange_orders)}"
         )
         print(
             "Telegram connections: "
